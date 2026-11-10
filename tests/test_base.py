@@ -1,4 +1,7 @@
-from slidge.util.test import SlidgeTest
+from typing import get_args, get_origin
+
+from slixmpp import JID
+from slidge.util.test import SlidgeTest, typed_dict_consistency_tester
 
 import slidge_whatsapp
 
@@ -10,3 +13,7 @@ class TestSlidgeWhatsapp(SlidgeTest):
         self.recv("<presence />")
         reply = self.next_sent()
         assert reply["type"] == "error"
+
+
+def test_preferences() -> None:
+    typed_dict_consistency_tester(slidge_whatsapp)

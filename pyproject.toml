@@ -14,7 +14,7 @@ classifiers = [
 ]
 dependencies = [
   "linkpreview>=0.11.0",
-  "slidge[qr]>=0.5.1,<0.6",
+  "slidge[qr]>=0.6.0beta0,<0.7",
 ]
 dynamic = ["version"]
 

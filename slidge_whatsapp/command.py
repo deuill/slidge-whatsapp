@@ -1,4 +1,6 @@
-from typing import TYPE_CHECKING, Optional
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
 
 from slidge.command import Command, CommandAccess, FormField
 from slidge.command.base import FormSession
@@ -24,7 +26,7 @@ class Logout(Command["Session"]):
 
     async def run(
         self,
-        session: Optional["Session"],
+        session: Session | None,
         ifrom: JID,
         *args: str,
     ) -> str:
@@ -56,10 +58,10 @@ class PairPhone(Command["Session"]):
 
     async def run(
         self,
-        session: Optional["Session"],
+        session: Session | None,
         ifrom: JID,
         *args: str,
-    ) -> FormSession["Session"]:
+    ) -> FormSession[Session]:
         return FormSession(
             title="Pair to WhatsApp via phone number",
             instructions="Enter your phone number in international format (e.g. +447700900000)",
@@ -69,7 +71,7 @@ class PairPhone(Command["Session"]):
 
     @staticmethod
     async def finish(
-        form_values: dict[str, str | None], session: "Session", _ifrom: JID
+        form_values: dict[str, str | None], session: Session, _ifrom: JID
     ) -> str:
         p = form_values.get("phone")
         if not is_valid_phone_number(p):
@@ -91,10 +93,10 @@ class ChangePresence(Command["Session"]):
 
     async def run(
         self,
-        session: Optional["Session"],
+        session: Session | None,
         ifrom: JID,
         *args: str,
-    ) -> FormSession["Session"]:
+    ) -> FormSession[Session]:
         return FormSession(
             title="Set WhatsApp web presence",
             instructions="Choose what type of presence you want to set",
@@ -113,9 +115,7 @@ class ChangePresence(Command["Session"]):
         )
 
     @staticmethod
-    async def finish(
-        form_values: dict[str, str], session: "Session", _ifrom: JID
-    ) -> str:
+    async def finish(form_values: dict[str, str], session: Session, _ifrom: JID) -> str:
         p = form_values.get("presence")
         if p == "available":
             session.whatsapp.SendPresence(whatsapp.PresenceAvailable, "")  # type:ignore[no-untyped-call]
@@ -139,7 +139,7 @@ class SubscribeToPresences(Command["Session"]):
 
     async def run(
         self,
-        session: Optional["Session"],
+        session: Session | None,
         ifrom: JID,
         *args: str,
     ) -> str:

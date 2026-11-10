@@ -9,10 +9,10 @@ from typing import TYPE_CHECKING
 
 import aiohttp
 from linkpreview import Link, LinkPreview
-from slidge.core.mixins import AvatarMixin as BaseAvatarMixin
 from slidge.util import replace_mentions
 from slidge.util.types import (
     AttachmentMessageProtocol,
+    Avatar,
     ChatState,
     Mention,
     XMPPMessageProtocol,
@@ -40,9 +40,10 @@ VIDEO_PREVIEW_DOMAINS = (
 )
 
 
-class AvatarMixin(BaseAvatarMixin):
+class AvatarMixin:
     legacy_id: str
-    session: Session
+    _session: Session
+    avatar: Avatar | None
 
     def update_whatsapp_avatar(self) -> None:
         unique_id = ""
@@ -50,17 +51,17 @@ class AvatarMixin(BaseAvatarMixin):
             # assert=workaround for poor type annotations in slidge core
             assert not isinstance(self.avatar.unique_id, int)
             unique_id = self.avatar.unique_id or ""
-        self.session.whatsapp.RequestAvatar(self.legacy_id, unique_id)  # type:ignore[no-untyped-call]
+        self._session.whatsapp.RequestAvatar(self.legacy_id, unique_id)  # type:ignore[no-untyped-call]
 
 
 class RecipientMixin(abc.ABC):
-    session: Session
+    _session: Session
     log: logging.Logger
     legacy_id: str
 
     @property
     def wa(self) -> whatsapp.Session:
-        return self.session.whatsapp
+        return self._session.whatsapp
 
     @abc.abstractmethod
     def get_wa_chat(self) -> whatsapp.Chat: ...
@@ -110,7 +111,7 @@ class RecipientMixin(abc.ABC):
         )
         self._set_reply_to(xmpp_msg, message)
         self.wa.SendMessage(message)  # type:ignore[no-untyped-call]
-        self.session.sent_msg_date_store.add(message_id)
+        self._session.sent_msg_date_store.add(message_id)
         return message_id
 
     async def _on_file(self, xmpp_msg: AttachmentMessageProtocol[Participant]) -> str:
@@ -144,7 +145,7 @@ class RecipientMixin(abc.ABC):
         )
         self._set_reply_to(xmpp_msg, message)
         self.wa.SendMessage(message)  # type:ignore[no-untyped-call]
-        self.session.sent_msg_date_store.add(message_id)
+        self._session.sent_msg_date_store.add(message_id)
         return message_id
 
     async def _on_correct(self, xmpp_msg: XMPPMessageProtocol[Participant]) -> None:
@@ -152,7 +153,7 @@ class RecipientMixin(abc.ABC):
         Request correction (aka editing) for a given WhatsApp message.
         """
         assert xmpp_msg.replace
-        if xmpp_msg.replace and not self.session.sent_msg_date_store.is_editable(
+        if xmpp_msg.replace and not self._session.sent_msg_date_store.is_editable(
             xmpp_msg.replace
         ):
             raise XMPPError(
@@ -169,17 +170,14 @@ class RecipientMixin(abc.ABC):
         self.wa.SendMessage(message)  # type:ignore[no-untyped-call]
 
     async def __get_preview(self, text: str) -> whatsapp.Preview | None:
-        enable_previews = self.session.user.preferences.get(
-            "enable_link_previews", True
-        )
-        if not enable_previews:
+        if not self._session.preferences.get("enable_link_previews", True):
             return None
         match = search(URL_SEARCH_REGEX, text)
         if not match:
             return None
         url = match.group("url")
         try:
-            async with self.session.http.get(url) as resp:
+            async with self._session.http.get(url) as resp:
                 if resp.status != 200:
                     self.log.debug(
                         "Could not generate a preview for %s because response status was %s",
@@ -205,7 +203,7 @@ class RecipientMixin(abc.ABC):
                 if not preview.title:
                     return None
                 thumbnail = (
-                    await get_url_bytes(self.session.http, preview.image)
+                    await get_url_bytes(self._session.http, preview.image)
                     if preview.image
                     else None
                 )
@@ -284,7 +282,7 @@ class RecipientMixin(abc.ABC):
         """
         Request deletion (aka retraction) for a given WhatsApp message.
         """
-        if not self.session.sent_msg_date_store.is_retractable(legacy_msg_id):
+        if not self._session.sent_msg_date_store.is_retractable(legacy_msg_id):
             raise XMPPError(
                 "bad-request",
                 "WhatsApp does not let you retract messages older than 2 days.",

@@ -1,17 +1,21 @@
 from __future__ import annotations
 
+import re
 import warnings
 from logging import getLevelName, getLogger
 from pathlib import Path
+from typing import Any
 
 from slidge import BaseGateway, global_config
 from slidge.command import FormField, commands_from_module
 from slidge.db.meta import JSONSerializable
+from slidge.util.types import LocalpartType
 from slixmpp import JID
+from slixmpp.exceptions import XMPPError
 
 from . import command, config
 from .generated import whatsapp
-from .session import Session
+from .session import ModuleData, Session
 
 REGISTRATION_INSTRUCTIONS = (
     "Continue and scan the resulting QR codes on your main device, or alternatively, "
@@ -26,7 +30,7 @@ WELCOME_MESSAGE = (
 )
 
 
-class Gateway(BaseGateway[Session]):
+class Gateway(BaseGateway[Session, Any, ModuleData]):
     COMPONENT_NAME = "WhatsApp (slidge)"
     COMPONENT_TYPE = "whatsapp"
     COMPONENT_AVATAR = "https://www.whatsapp.com/apple-touch-icon.png"
@@ -42,14 +46,14 @@ class Gateway(BaseGateway[Session]):
             var="enable_link_previews",
             label="Generate link previews for URLs sent in outgoing messages",
             value="true",
-            required=False,
+            required=True,
             type="boolean",
         ),
         FormField(
             var="roster_add_non_friends",
             label="Synchronize non-friends (such as group participants) to the XMPP roster",
             value="true",
-            required=False,
+            required=True,
             type="boolean",
         ),
     ]
@@ -58,7 +62,7 @@ class Gateway(BaseGateway[Session]):
 
     MARK_ALL_MESSAGES = True
     THREADS = False
-    GROUPS = True
+    ROOMS = True
     PROPER_RECEIPTS = True
 
     COMMANDS = BaseGateway.COMMANDS + commands_from_module(command)
@@ -77,6 +81,22 @@ class Gateway(BaseGateway[Session]):
         self.whatsapp.TempDir = str(global_config.HOME_DIR / "tmp")
         self.whatsapp.Init()
 
+    def localpart_to_legacy_id(self, localpart: str) -> tuple[LocalpartType, str]:
+        if localpart.startswith("+"):
+            phone = localpart[1:]
+            if not re.match(r"\d+", phone):
+                raise XMPPError(
+                    "bad-request", f"This does not look like a phone number: {phone}"
+                )
+            return "contact", f"{phone}@{whatsapp.DefaultUserServer}"
+        elif localpart.startswith("#"):
+            return "room", f"{localpart[1:]}@{whatsapp.DefaultGroupServer}"
+        else:
+            raise XMPPError("bad-request", "slidge-whatsapp JIDs start with + or #")
+
+    def legacy_id_to_localpart(self, type_: LocalpartType, legacy_id: str) -> str:
+        return f"{'+' if type_ == 'contact' else '#'}{legacy_id.split('@')[0]}"
+
     async def validate(
         self, user_jid: JID, registration_form: JSONSerializable
     ) -> None:
@@ -93,7 +113,7 @@ class Gateway(BaseGateway[Session]):
         """
         session.whatsapp.Logout()  # type:ignore[no-untyped-call]
         try:
-            device_id = session.user.legacy_module_data["device_id"]
+            device_id = session.legacy_module_data["device_id"]
             self.whatsapp.CleanupSession(whatsapp.LinkedDevice(ID=device_id))  # type:ignore[no-untyped-call]
         except KeyError:
             pass

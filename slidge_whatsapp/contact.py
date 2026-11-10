@@ -1,10 +1,15 @@
+from __future__ import annotations
+
+import re
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from slidge.contact import LegacyContact, LegacyRoster
+from slidge.util import batch_set_attributes
 from slidge.util.types import XMPPMessageProtocol
 from slixmpp.exceptions import XMPPError
+from typing_extensions import TypedDict
 
 from . import config
 from .generated import whatsapp
@@ -15,26 +20,40 @@ if TYPE_CHECKING:
     from .session import Session
 
 
-class Contact(AvatarMixin, RecipientMixin, LegacyContact):
-    session: "Session"
+class _Attr(TypedDict, total=True):
+    lid: str | None
+
+
+class Contact(AvatarMixin, RecipientMixin, LegacyContact[_Attr]):  # type:ignore[type-var]
+    _session: Session
 
     CORRECTION = True
     REACTIONS_SINGLE_EMOJI = True
 
-    async def update_presence(
+    @property
+    def lid(self) -> str | None:
+        return self.extra_attributes.get("lid")
+
+    @lid.setter
+    def lid(self, value: str | None) -> None:
+        self.extra_attributes["lid"] = value
+
+    @batch_set_attributes
+    def update_presence(
         self, presence: whatsapp.PresenceKind, last_seen_timestamp: int
     ) -> None:
-        last_seen = (
+        self.last_seen = (
             datetime.fromtimestamp(last_seen_timestamp, tz=UTC)
             if last_seen_timestamp > 0
             else None
         )
         if presence == whatsapp.PresenceUnavailable:  # type:ignore[comparison-overlap]
-            self.away(last_seen=last_seen)
+            self.pshow = "away"
         else:
-            self.online(last_seen=last_seen)
+            self.pshow = "available"
 
-    async def update_info(self, wa_contact: whatsapp.Contact | None = None) -> None:
+    @batch_set_attributes
+    def update_info(self, wa_contact: whatsapp.Contact) -> None:
         if whatsapp.IsAnonymousJID(self.legacy_id):  # type:ignore[no-untyped-call]
             raise XMPPError(
                 "item-not-found", f"LIDs are not valid contact IDs: {self.legacy_id}"
@@ -42,38 +61,36 @@ class Contact(AvatarMixin, RecipientMixin, LegacyContact):
         # If we receive presences, the status will be updated accordingly. But presences do not
         # work reliably, and having contacts offline has annoying side effects, such as contacts not
         # appearing in the participant list of groups.
-        self.online()
-        if wa_contact is None:
-            self.session.log.debug("No more info for me!")
-            return
 
-        self.session.log.debug(
+        self._session.log.debug(
             "User named %s, friend: %s", wa_contact.Name, wa_contact.IsFriend
         )
         self.name = wa_contact.Name
         self.is_friend = bool(
             wa_contact.IsFriend
-            or self.session.user.preferences.get("roster_add_non_friends", True)
+            or self._session.preferences.get("roster_add_non_friends", True)
         )
         self.update_whatsapp_avatar()
-        self.set_vcard(full_name=self.name, phone=str(self.jid.local))
+        self.phones = [self.phone]
+        if isinstance(wa_contact.Actor, whatsapp.Actor):
+            self.lid = wa_contact.Actor.LID
 
     def get_wa_chat(self) -> whatsapp.Chat:
         return whatsapp.Chat(JID=self.legacy_id, IsGroup=False)  # type:ignore[no-untyped-call]
 
     async def get_wa_actor(self, legacy_msg_id: str) -> whatsapp.Actor:
-        carbon = self.session.message_is_carbon(self, legacy_msg_id)
+        carbon = self._session.message_is_carbon(self, legacy_msg_id)
         return whatsapp.Actor(  # type:ignore[no-untyped-call]
-            JID=self.session.contacts.user_legacy_id if carbon else self.legacy_id,
+            JID=self._session.contacts.user_legacy_id if carbon else self.legacy_id,
             IsMe=carbon,
         )
 
     @property
     def phone(self) -> str:
-        return self.legacy_id.split("@")[0]
+        return self.jid.local
 
     def _set_reply_to(
-        self, xmpp_msg: XMPPMessageProtocol["Participant"], wa_msg: whatsapp.Message
+        self, xmpp_msg: XMPPMessageProtocol[Participant], wa_msg: whatsapp.Message
     ) -> None:
         if not xmpp_msg.reply:
             return
@@ -86,48 +103,51 @@ class Contact(AvatarMixin, RecipientMixin, LegacyContact):
 
         if xmpp_msg.reply.to == "self":
             wa_msg.OriginActor.IsMe = True
-            wa_msg.OriginActor.JID = self.session.contacts.user_legacy_id
+            wa_msg.OriginActor.JID = self._session.contacts.user_legacy_id
             return
 
         wa_msg.OriginActor.JID = self.legacy_id
 
 
 class Roster(LegacyRoster[Contact]):
-    session: "Session"
+    _session: Session
 
     async def fill(self) -> AsyncIterator[Contact]:
         """
         Retrieve contacts from remote WhatsApp service, subscribing to their presence and adding to
         local roster.
         """
-        wa_contacts = self.session.whatsapp.GetContacts(  # type:ignore[no-untyped-call]
+        wa_contacts = self._session.whatsapp.GetContacts(  # type:ignore[no-untyped-call]
             refresh=config.ALWAYS_SYNC_ROSTER
         )
         for wa_contact in wa_contacts:
-            contact = await self.add_whatsapp_contact(wa_contact)
+            contact = await self.by_wa_contact(wa_contact)
             if contact is not None:
                 yield contact
-        self.session.whatsapp.SubscribeToPresences()  # type:ignore[no-untyped-call]
+        self._session.whatsapp.SubscribeToPresences()  # type:ignore[no-untyped-call]
 
-    async def add_whatsapp_contact(self, data: whatsapp.Contact) -> Contact | None:
+    async def by_wa_contact(self, wa_contact: whatsapp.Contact) -> Contact | None:
         """
         Adds a WhatsApp contact to local roster, filling all required and optional information.
         """
-        # Don't attempt to add ourselves to the roster.
-        if self.user_legacy_id == data.Actor.JID:
+        legacy_id = wa_contact.Actor.JID or wa_contact.Actor.LID
+        if legacy_id is None:
+            self.log.warning("Neither JID nor LID? %r", wa_contact)
             return None
-        if not data.Actor.JID:
-            return None
-        return await self.by_legacy_id(data.Actor.JID, data)
+        contact = await self.get_or_create(legacy_id, wa_contact)
+        contact.update_info(wa_contact)
+        return contact
 
-    async def legacy_id_to_jid_username(self, legacy_id: str) -> str:
-        if "@" not in legacy_id:
-            raise XMPPError("item-not-found", "Invalid contact ID, not a JID")
-        return "+" + legacy_id[: legacy_id.find("@")]
-
-    async def jid_username_to_legacy_id(self, jid_username: str) -> str:
-        if jid_username.startswith("#"):
-            raise XMPPError("item-not-found", "Invalid contact ID: group ID given")
-        if not jid_username.startswith("+"):
-            raise XMPPError("item-not-found", "Invalid contact ID, expected '+' prefix")
-        return jid_username.removeprefix("+") + "@" + whatsapp.DefaultUserServer
+    async def create(
+        self, legacy_id: str, wa_contact: whatsapp.Contact | None = None
+    ) -> Contact:
+        if re.match(rf"\d+@{whatsapp.DefaultUserServer}", legacy_id):
+            contact = self._create(legacy_id)
+        else:
+            raise XMPPError(
+                "internal-server-error",
+                f"This does not like a valid whatsapp adress: {legacy_id!r}",
+            )
+        if wa_contact is not None:
+            contact.update_info(wa_contact)
+        return contact

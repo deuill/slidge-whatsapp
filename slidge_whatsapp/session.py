@@ -5,22 +5,22 @@ import os
 import warnings
 from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime, timedelta
-from functools import wraps
-from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 from urllib.parse import quote as url_quote
 
 import sqlalchemy
 from slidge import BaseSession
 from slidge.command import FormField, SearchResult
 from slidge.command.user import SyncContacts
-from slidge.contact.roster import ContactIsUser
 from slidge.db.models import ArchivedMessage, GatewayUser
+from slidge.space import LegacySpaceNodes
 from slidge.util import is_valid_phone_number
 from slidge.util.types import (
     Avatar,
     LegacyAttachment,
     MessageReference,
     PseudoPresenceShow,
+    UserPreferences,
 )
 from slidge.util.types import LinkPreview as SlidgeLinkPreview
 from slixmpp.exceptions import XMPPError
@@ -28,7 +28,7 @@ from slixmpp.types import ResourceDict
 
 from .contact import Contact, Roster
 from .generated import go, whatsapp
-from .group import MUC, Bookmarks, Participant
+from .group import Bookmarks, Participant, Room
 
 if TYPE_CHECKING:
     from .gateway import Gateway
@@ -44,38 +44,28 @@ MESSAGE_LOGGED_OUT = (
 )
 
 
-Recipient = Contact | MUC
+Recipient = Contact | Room
 
 
-P = ParamSpec("P")
-T = TypeVar("T")
+class Preferences(UserPreferences, total=False, closed=True):
+    enable_link_previews: bool
+    roster_add_non_friends: bool
 
 
-WrappedSessionMethod = Callable[Concatenate["Session", P], Coroutine[Any, Any, T]]
+class ModuleData(TypedDict):
+    device_id: str
 
 
-def ignore_contact_is_user[**P, T](
-    func: WrappedSessionMethod[P, T],
-) -> WrappedSessionMethod[P, T | None]:
-    @wraps(func)
-    async def wrapped(self: Session, /, *a: P.args, **k: P.kwargs) -> T | None:
-        try:
-            return await func(self, *a, **k)
-        except ContactIsUser as e:
-            self.log.debug("A wild ContactIsUser has been raised!", exc_info=e)
-            return None
-
-    return wrapped
-
-
-class Session(BaseSession[Roster, Bookmarks]):
+class Session(
+    BaseSession[Roster, Bookmarks, LegacySpaceNodes, ModuleData, Preferences]
+):
     xmpp: Gateway
 
     def __init__(self, user: GatewayUser) -> None:
         super().__init__(user)
         self.sent_msg_date_store = AutoExpiryStore()
         try:
-            device = whatsapp.LinkedDevice(ID=self.user.legacy_module_data["device_id"])  # type:ignore[no-untyped-call]
+            device = whatsapp.LinkedDevice(ID=self.legacy_module_data["device_id"])  # type:ignore[no-untyped-call]
         except KeyError:
             device = whatsapp.LinkedDevice()  # type:ignore[no-untyped-call]
         self.__presence_status: str = ""
@@ -103,7 +93,6 @@ class Session(BaseSession[Roster, Bookmarks]):
         self.whatsapp.Disconnect()  # type:ignore[no-untyped-call]
         self.logged = False
 
-    @ignore_contact_is_user
     async def handle_event(self, event_kind: int, ptr: int) -> None:
         """
         Handle incoming event, as propagated by the WhatsApp adapter. Typically, events carry all
@@ -118,7 +107,7 @@ class Session(BaseSession[Roster, Bookmarks]):
             whatsapp.EventLoggedOut,
         ):
             await self.contacts.ready
-            await self.bookmarks.ready
+            await self.rooms.ready
         event = whatsapp.EventPayload(handle=ptr)  # type:ignore[no-untyped-call]
         match event_kind:
             case whatsapp.EventQRCode:
@@ -156,7 +145,7 @@ class Session(BaseSession[Roster, Bookmarks]):
 
     async def on_wa_pair(self, device_id: str) -> None:
         self.send_gateway_message(MESSAGE_PAIR_SUCCESS)
-        self.legacy_module_data_set({"device_id": device_id})
+        self.legacy_module_data["device_id"] = device_id
 
     async def on_wa_connect(self, connect: whatsapp.Connect) -> None:
         # On re-pair, Session.login() is not called by slidge core, so the status message is
@@ -188,7 +177,7 @@ class Session(BaseSession[Roster, Bookmarks]):
             message += f"\nReason: {logged_out.Reason}"
         self.send_gateway_message(message)
         self.send_gateway_status("Logged out", show="away")
-        for muc in self.bookmarks:
+        for muc in self.rooms:
             # When we are logged out, the initial history sync may not completely
             # cover the "hole" between logout and re-pair, so we want to request
             # more history.
@@ -196,18 +185,15 @@ class Session(BaseSession[Roster, Bookmarks]):
 
     async def on_wa_contact(self, wa_contact: whatsapp.Contact) -> None:
         if wa_contact.Actor.JID:
-            await self.contacts.by_legacy_id(wa_contact.Actor.JID, wa_contact)
-        elif wa_contact.Actor.LID:
-            await self.bookmarks.rename_anonymous_participants(wa_contact)
+            await self.contacts.by_wa_contact(wa_contact)
 
     async def on_wa_group(self, group: whatsapp.Group) -> None:
-        muc = await self.bookmarks.by_legacy_id(group.JID, group)
-        await muc.add_to_bookmarks()
+        await self.rooms.by_wa_group(group)
 
     async def on_wa_presence(self, presence: whatsapp.Presence) -> None:
-        if presence.Actor.JID:
-            contact = await self.contacts.by_legacy_id(presence.Actor.JID)
-            await contact.update_presence(presence.Kind, presence.LastSeen)
+        if not presence.Actor.IsMe and presence.Actor.JID:
+            contact = await self.contacts.get_or_create(presence.Actor.JID)
+            contact.update_presence(presence.Kind, presence.LastSeen)
         # TODO: LID participant presence update?
 
     async def on_wa_chat_state(self, state: whatsapp.ChatState) -> None:
@@ -219,7 +205,7 @@ class Session(BaseSession[Roster, Bookmarks]):
         contact, _muc = await self.__get_contact_or_participant(state.Chat, state.Actor)
         if state.Kind == whatsapp.ChatStateComposing:
             contact.composing()
-            contact.online(last_seen=datetime.now())
+            contact.last_seen = datetime.now()
         elif state.Kind == whatsapp.ChatStatePaused:
             contact.paused()
 
@@ -239,13 +225,13 @@ class Session(BaseSession[Roster, Bookmarks]):
                 contact.received(message_id)
             elif receipt.Kind == whatsapp.ReceiptRead:
                 contact.displayed(legacy_msg_id=message_id, carbon=receipt.Actor.IsMe)
-                contact.online(last_seen=datetime.now())
+                contact.last_seen = datetime.now()
 
     async def on_wa_call(self, call: whatsapp.Call) -> None:
         if not call.Actor.JID:
             warnings.warn(f"Ignoring a call: {call}")
             return
-        contact = await self.contacts.by_legacy_id(call.Actor.JID)
+        contact = await self.contacts.get_or_create(call.Actor.JID)
         text = f"from {_contact_label(contact)}"
         if call.State == whatsapp.CallIncoming:
             text = "Incoming call " + text
@@ -296,7 +282,7 @@ class Session(BaseSession[Roster, Bookmarks]):
         actor, muc = await self.__get_contact_or_participant(
             message.Chat, message.Actor
         )
-        actor.online(last_seen=datetime.now())
+        actor.last_seen = datetime.now()
         if message.GroupInvite.JID:
             muc = await self.bookmarks.by_legacy_id(message.GroupInvite.JID)
             self.send_gateway_message(
@@ -332,7 +318,7 @@ class Session(BaseSession[Roster, Bookmarks]):
         )
 
     async def on_wa_msg_plain(
-        self, message: whatsapp.Message, actor: Contact | Participant, muc: MUC | None
+        self, message: whatsapp.Message, actor: Contact | Participant, muc: Room | None
     ) -> None:
         actor.send_text(
             body=await self.__get_body(message, muc),
@@ -344,7 +330,7 @@ class Session(BaseSession[Roster, Bookmarks]):
         )
 
     async def on_wa_msg_attachment(
-        self, message: whatsapp.Message, actor: Contact | Participant, muc: MUC | None
+        self, message: whatsapp.Message, actor: Contact | Participant, muc: Room | None
     ) -> None:
         attachments = await Attachment.convert_list(message.Attachments, muc)
         try:
@@ -366,7 +352,7 @@ class Session(BaseSession[Roster, Bookmarks]):
                         self.log.exception("Unlinking attachment tempfile failed.")
 
     async def on_wa_msg_edit(
-        self, message: whatsapp.Message, actor: Contact | Participant, muc: MUC | None
+        self, message: whatsapp.Message, actor: Contact | Participant, muc: Room | None
     ) -> None:
         actor.correct(
             legacy_msg_id=message.ReferenceID,
@@ -378,7 +364,7 @@ class Session(BaseSession[Roster, Bookmarks]):
         )
 
     async def on_wa_msg_revoke(
-        self, message: whatsapp.Message, actor: Contact | Participant, muc: MUC | None
+        self, message: whatsapp.Message, actor: Contact | Participant, muc: Room | None
     ) -> None:
         if muc is None or message.OriginActor.JID == message.Actor.JID:
             actor.retract(legacy_msg_id=message.ID, carbon=message.Actor.IsMe)
@@ -387,13 +373,13 @@ class Session(BaseSession[Roster, Bookmarks]):
             actor.moderate(legacy_msg_id=message.ID)
 
     async def on_wa_msg_reaction(
-        self, message: whatsapp.Message, actor: Contact | Participant, _muc: MUC | None
+        self, message: whatsapp.Message, actor: Contact | Participant, _muc: Room | None
     ) -> None:
         emojis = [message.Body] if message.Body else []
         actor.react(legacy_msg_id=message.ID, emojis=emojis, carbon=message.Actor.IsMe)
 
     async def on_wa_msg_poll(
-        self, message: whatsapp.Message, actor: Contact | Participant, muc: MUC | None
+        self, message: whatsapp.Message, actor: Contact | Participant, muc: Room | None
     ) -> None:
         body = f"🗳 {message.Poll.Title}"
         for option in message.Poll.Options:
@@ -419,9 +405,9 @@ class Session(BaseSession[Roster, Bookmarks]):
 
     async def on_wa_avatar(self, avatar: whatsapp.Avatar) -> None:
         if avatar.IsGroup:
-            chat: MUC | Contact = await self.bookmarks.by_legacy_id(avatar.ResourceID)
+            chat: Room | Contact = await self.rooms.get_or_create(avatar.ResourceID)
         else:
-            chat = await self.contacts.by_legacy_id(avatar.ResourceID)
+            chat = await self.contacts.get_or_create(avatar.ResourceID)
         chat.avatar = Avatar(url=avatar.URL or None, unique_id=avatar.ID or None)
 
     async def on_presence(
@@ -469,17 +455,6 @@ class Session(BaseSession[Roster, Bookmarks]):
             go.Slice_byte.from_bytes(bytes_) if bytes_ else go.Slice_byte(),  # type:ignore[no-untyped-call]
         )
 
-    async def on_create_group(self, name: str, contacts: list[Contact]) -> str:
-        """
-        Creates a WhatsApp group for the given human-readable name and participant list.
-        """
-        group = self.whatsapp.CreateGroup(
-            name,
-            go.Slice_string([c.legacy_id for c in contacts]),  # type:ignore[no-untyped-call]
-        )
-        muc = await self.bookmarks.by_legacy_id(group.JID)
-        return muc.legacy_id
-
     async def on_search(self, form_values: dict[str, str]) -> SearchResult | None:
         """
         Searches for, and automatically adds, WhatsApp contact based on phone number. Phone numbers
@@ -493,9 +468,8 @@ class Session(BaseSession[Roster, Bookmarks]):
         if not data.Actor.JID:
             return None
 
-        contact = await self.contacts.add_whatsapp_contact(data)
+        contact = await self.contacts.by_wa_contact(data)
         assert contact is not None
-        await contact.add_to_roster()
 
         return SearchResult(
             fields=[FormField("phone"), FormField("jid", type="jid-single")],
@@ -503,15 +477,15 @@ class Session(BaseSession[Roster, Bookmarks]):
         )
 
     async def on_preferences(
-        self, previous: dict[str, Any], new: dict[str, Any]
+        self, previous: dict[str, object], new: Preferences
     ) -> None:
-        if previous.get("roster_add_non_friends") != new.get("roster_add_non_friends"):
+        if previous.get("roster_add_non_friends") != new["roster_add_non_friends"]:
             self.log.debug(
                 "Running contact sync after group contacts in roster policy change"
             )
             # This updates the "friend" status of contacts
             for wa_contact in self.whatsapp.GetContacts(refresh=True):  # type:ignore[no-untyped-call]
-                await self.contacts.add_whatsapp_contact(wa_contact)
+                await self.contacts.by_wa_contact(wa_contact)
             # This works but is really hacky, slidge core should expose this more cleanly
             await SyncContacts.sync(self, self, self.user_jid)  # type:ignore
 
@@ -519,7 +493,7 @@ class Session(BaseSession[Roster, Bookmarks]):
         with self.xmpp.store.session() as orm:
             return bool(
                 self.xmpp.store.id_map.get_xmpp(
-                    orm, c.stored.id, legacy_msg_id, c.is_group
+                    orm, c._stored.id, legacy_msg_id, c.is_group
                 )
             )
 
@@ -532,7 +506,7 @@ class Session(BaseSession[Roster, Bookmarks]):
         return f"Connected as {self.user_phone}"
 
     async def __get_body(
-        self, message: whatsapp.Message, muc: MUC | None = None
+        self, message: whatsapp.Message, muc: Room | None = None
     ) -> str:
         body: str = message.Body
         if muc:
@@ -553,7 +527,7 @@ class Session(BaseSession[Roster, Bookmarks]):
         return body
 
     async def __get_reply_to(
-        self, message: whatsapp.Message, muc: MUC | None = None
+        self, message: whatsapp.Message, muc: Room | None = None
     ) -> MessageReference | None:
         if not message.ReplyID:
             return None
@@ -585,43 +559,38 @@ class Session(BaseSession[Roster, Bookmarks]):
 
     async def __get_contact_or_participant(
         self, chat: whatsapp.Chat, actor: whatsapp.Actor
-    ) -> tuple[Contact | Participant, MUC | None]:
+    ) -> tuple[Contact | Participant, Room | None]:
         """
         Return either a Contact or a Participant instance for the given contact and group JIDs.
         """
         if chat.IsGroup:
-            muc = await self.bookmarks.by_legacy_id(chat.JID)
+            muc = await self.rooms.get_or_create(chat.JID)
             if actor.IsMe:
-                return (
-                    await muc.get_user_participant(occupant_id=actor.LID or None),
-                    muc,
-                )
+                return muc.participants.get_user(), muc
             elif actor.JID:
                 return (
-                    await muc.get_participant_by_legacy_id(
-                        actor.JID, occupant_id=actor.LID or None
-                    ),
+                    await muc.participants.get_or_create_by_legacy_id(actor.JID),
                     muc,
                 )
             else:
                 assert actor.LID
-                return await muc.get_participant(occupant_id=actor.LID), muc
+                return await muc.participants.get_or_create_by_legacy_id(actor.LID), muc
         elif not actor.JID:
             raise ValueError("Contact for anonymous JID")
         else:
-            return await self.contacts.by_legacy_id(chat.JID), None
+            return await self.contacts.get_or_create(chat.JID), None
 
 
 class Attachment(LegacyAttachment):
     @staticmethod
     async def convert_list(
-        attachments: list[whatsapp.Attachment], muc: MUC | None = None
+        attachments: list[whatsapp.Attachment], muc: Room | None = None
     ) -> list[Attachment]:
         return [await Attachment.convert(attachment, muc) for attachment in attachments]
 
     @staticmethod
     async def convert(
-        wa_attachment: whatsapp.Attachment, muc: MUC | None = None
+        wa_attachment: whatsapp.Attachment, muc: Room | None = None
     ) -> Attachment:
         content_type = wa_attachment.MIME
         caption = (

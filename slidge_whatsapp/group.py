@@ -1,17 +1,22 @@
+from __future__ import annotations
+
 import re
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, cast
 
-from slidge.db.meta import JSONSerializable
-from slidge.group import LegacyBookmarks, LegacyMUC, LegacyParticipant, MucType
+from slidge.core.mixins import PresenceMixin
+from slidge.room import LegacyBookmarks, LegacyParticipant, LegacyRoom, RoomType
+from slidge.util import batch_set_attributes
 from slidge.util.types import (
     Hat,
     HoleBound,
     MucAffiliation,
-    MUCMessageProtocol,
+    RoomMessageProtocol,
     XMPPMessageProtocol,
 )
 from slixmpp.exceptions import XMPPError
+from typing_extensions import TypedDict
 
 from .generated import go, whatsapp
 from .mixins import AvatarMixin, RecipientMixin, strip_quote_prefix
@@ -21,25 +26,23 @@ if TYPE_CHECKING:
     from .session import Session
 
 
-class Participant(LegacyParticipant["Contact"]):
-    muc: "MUC"
-    session: "Session"
+_last_seen = cast(property, PresenceMixin.last_seen)  # ty:ignore
 
-    def online(
-        self,
-        status: str | None = None,
-        last_seen: datetime | None = None,
-    ) -> None:
+
+class Participant(LegacyParticipant["Contact"]):
+    _room: Room
+    _session: Session
+
+    @_last_seen.setter
+    def last_seen(self, last_seen: datetime | None) -> None:
         if self.is_user:
-            # "user participant" presences are not something we want to bridge
-            # on joining a MUC, slidge sends a basic "online" presence for the user,
-            # and we have no reason to ever send another one.
             return
         if self.contact is None:
-            super().online(status, last_seen)
+            _last_seen.__set__(self, last_seen)
         else:
-            self.contact.online(status, last_seen)
+            self.contact.last_seen = last_seen
 
+    @batch_set_attributes
     def update_whatsapp_info(self, data: whatsapp.GroupParticipant) -> None:
         if data.Affiliation == whatsapp.GroupAffiliationAdmin:
             # Only owners can change the group name according to
@@ -63,15 +66,13 @@ class Participant(LegacyParticipant["Contact"]):
 
     async def on_set_affiliation(  # type:ignore[override]  # ty:ignore[invalid-method-override]
         self,
-        contact: "Contact",
+        contact: Contact,
         affiliation: MucAffiliation,
         reason: str | None,
         nickname: str | None,
     ) -> None:
         if affiliation == "member":
-            participant = await self.muc.get_participant_by_contact(  # type:ignore[call-overload]  # ty:ignore
-                contact, create=False
-            )
+            participant = self._room.participants.get_by_contact(contact)
             if participant is None or participant.affiliation in ("outcast", "none"):
                 action = whatsapp.GroupParticipantActionAdd
             elif participant.affiliation == "member":
@@ -87,7 +88,7 @@ class Participant(LegacyParticipant["Contact"]):
                 "bad-request",
                 f"You can't make a participant '{affiliation}' in WhatsApp",
             )
-        self.session.whatsapp.UpdateGroupParticipants(
+        self._session.whatsapp.UpdateGroupParticipants(
             contact.legacy_id,
             whatsapp.Slice_whatsapp_GroupParticipant(  # type:ignore[no-untyped-call]
                 [
@@ -100,8 +101,17 @@ class Participant(LegacyParticipant["Contact"]):
         )
 
 
-class MUC(RecipientMixin, AvatarMixin, LegacyMUC[Participant]):
-    session: "Session"
+class _RoomAttr(TypedDict, total=True):
+    history_requested: bool
+
+
+# soon recognized by mypy? https://github.com/python/mypy/issues/18176
+class Room(  # ty:ignore
+    RecipientMixin,
+    AvatarMixin,
+    LegacyRoom[Participant, _RoomAttr],  # type:ignore[type-var]
+):
+    _session: Session
 
     HAS_DESCRIPTION = False
     REACTIONS_SINGLE_EMOJI = True
@@ -111,24 +121,11 @@ class MUC(RecipientMixin, AvatarMixin, LegacyMUC[Participant]):
 
     @property
     def history_requested(self) -> bool:
-        return self._history_requested
+        return self.extra_attributes.get("history_requested", False)
 
     @history_requested.setter
     def history_requested(self, flag: bool) -> None:
-        if self._history_requested == flag:
-            return
-        self._history_requested = flag
-        self.commit()
-
-    def serialize_extra_attributes(self) -> JSONSerializable:
-        return {"history_requested": self._history_requested}
-
-    def deserialize_extra_attributes(self, data: JSONSerializable) -> None:
-        self._history_requested = bool(data.get("history_requested", False))
-
-    async def update_info(self, info: whatsapp.Group | None = None) -> None:
-        if info is not None:
-            await self.update_whatsapp_info(info)
+        self.extra_attributes["history_requested"] = flag
 
     async def backfill(
         self,
@@ -154,7 +151,7 @@ class MUC(RecipientMixin, AvatarMixin, LegacyMUC[Participant]):
             Actor=await self.get_wa_actor(before.id),
             Timestamp=int(before.timestamp.timestamp()),
         )
-        self.session.whatsapp.RequestMessageHistory(self.legacy_id, oldest_message)  # type:ignore[no-untyped-call]
+        self._session.whatsapp.RequestMessageHistory(self.legacy_id, oldest_message)  # type:ignore[no-untyped-call]
         self.history_requested = True
 
     def get_sender_lid(self, legacy_msg_id: str) -> str:
@@ -164,25 +161,25 @@ class MUC(RecipientMixin, AvatarMixin, LegacyMUC[Participant]):
             raise XMPPError(
                 "internal-server-error", f"Message {legacy_msg_id} is not in archive"
             )
-        occupant_id = message.occupant_id
-        assert occupant_id is not None
-        if occupant_id == "slidge-user":
-            return self.session.contacts.user_legacy_id  # type:ignore
-        if occupant_id.endswith("@lid"):
-            return occupant_id
-        # this part _should_ not be reached, but it is a safeguard against sending
-        # bad stuff to whatsapp
-        raise XMPPError(
-            "internal-server-error",
-            f"Stored message sender is not a LID: {occupant_id}",
-        )
+        if not message.author_jid_localpart:
+            raise XMPPError(
+                "internal-server-error",
+                f"Cannot reply to anonymous participant? {message.author_resource!r}",
+            )
+        _, legacy_id = self.xmpp.localpart_to_legacy_id(message.author_jid_localpart)
+        wa_contact = self._session.contacts.get(legacy_id)
+        if wa_contact is None:
+            raise XMPPError("internal-server-error", f"No contact? {legacy_id!r}")
+        if wa_contact.lid is None:
+            raise XMPPError("internal-server-error", f"No LID? {legacy_id!r}")
+        return wa_contact.lid
 
     async def update_whatsapp_info(self, info: whatsapp.Group) -> None:
         """
         Set MUC information based on WhatsApp group information, which may or may not be partial in
         case of updates to existing MUCs.
         """
-        self.type = MucType.GROUP
+        self.type = RoomType.GROUP
         if info.Nickname:
             self.user_nick = info.Nickname
         if info.Name:
@@ -221,13 +218,13 @@ class MUC(RecipientMixin, AvatarMixin, LegacyMUC[Participant]):
             if p.contact is not None:
                 mapping[p.contact.phone] = p.nickname
             mapping[p.lid] = p.nickname
-        if self.session.user_phone:
-            mapping[self.session.user_phone.removeprefix("+")] = self.user_nick
+        if self._session.user_phone:
+            mapping[self._session.user_phone.removeprefix("+")] = self.user_nick
 
         return replace_whatsapp_mentions(text, mapping=mapping)
 
     async def on_avatar(self, data: bytes | None, mime: str | None) -> None:
-        self.session.whatsapp.SetAvatar(
+        self._session.whatsapp.SetAvatar(
             self.legacy_id,
             go.Slice_byte.from_bytes(data) if data else go.Slice_byte(),  # type:ignore[no-untyped-call]
         )
@@ -239,11 +236,11 @@ class MUC(RecipientMixin, AvatarMixin, LegacyMUC[Participant]):
     ) -> None:
         # there are no group descriptions in WA, but topics=subjects
         if self.name != name:
-            self.session.whatsapp.SetGroupName(self.legacy_id, name)  # type:ignore[no-untyped-call]
+            self._session.whatsapp.SetGroupName(self.legacy_id, name)  # type:ignore[no-untyped-call]
 
     async def on_set_subject(self, subject: str) -> None:
         if self.subject != subject:
-            self.session.whatsapp.SetGroupTopic(self.legacy_id, subject)  # type:ignore[no-untyped-call]
+            self._session.whatsapp.SetGroupTopic(self.legacy_id, subject)  # type:ignore[no-untyped-call]
 
     async def on_moderate(self, legacy_msg_id: str, reason: str | None) -> None:
         message = whatsapp.Message(  # type:ignore[no-untyped-call]
@@ -252,17 +249,17 @@ class MUC(RecipientMixin, AvatarMixin, LegacyMUC[Participant]):
             Chat=self.get_wa_chat(),
             OriginActor=await self.get_wa_actor(legacy_msg_id),
         )
-        self.session.whatsapp.SendMessage(message)  # type:ignore[no-untyped-call]
+        self._session.whatsapp.SendMessage(message)  # type:ignore[no-untyped-call]
         # Apparently, no revoke event is received by whatsmeow after sending
         # the revoke message, so we need to "echo" it here.
-        part = await self.get_user_participant()
+        part = self.participants.get_user()
         part.moderate(legacy_msg_id)
 
     async def on_leave_group(self, legacy_muc_id: str) -> None:
         """
         Removes own user from given WhatsApp group.
         """
-        self.session.whatsapp.LeaveGroup(legacy_muc_id)  # type:ignore[no-untyped-call]
+        self._session.whatsapp.LeaveGroup(legacy_muc_id)  # type:ignore[no-untyped-call]
 
     def get_wa_chat(self) -> whatsapp.Chat:
         return whatsapp.Chat(JID=self.legacy_id, IsGroup=True)  # type:ignore[no-untyped-call]
@@ -270,38 +267,19 @@ class MUC(RecipientMixin, AvatarMixin, LegacyMUC[Participant]):
     async def get_participant_by_actor(
         self, actor: whatsapp.Actor, nickname: str = "", create: bool = True
     ) -> Participant | None:
-        if actor.IsMe:
-            return await self.get_user_participant(occupant_id=actor.LID)
-        elif actor.JID:
-            assert isinstance(actor.JID, str)
-            assert isinstance(actor.LID, str)
-            # call-overload? because https://github.com/python/mypy/issues/14764
-            # FIXME?: missing overload in slidge core
-            return await self.get_participant_by_legacy_id(  # type:ignore[call-overload,no-any-return]
-                actor.JID, occupant_id=actor.LID, create=create
-            )
+        legacy_id = actor.JID or actor.LID
+        if legacy_id:
+            return await self.participants.get_or_create_by_legacy_id(legacy_id)
         else:
-            if not actor.LID:
-                return None
-            return await self.get_participant(
-                nickname,
-                occupant_id=actor.LID,
-                create=create,
-            )
+            return self.participants.get_or_create(nick=nickname)
 
     async def get_wa_actor(self, legacy_msg_id: str) -> whatsapp.Actor:
         lid = self.get_sender_lid(legacy_msg_id)
         jid = ""
-        # I don't think we need a JID in groups now, but here is how we could get it
-        # part = await self.get_participant(occupant_id=lid)
-        # if part.contact:
-        #     jid = part.contact.legacy_id
-        # elif part.is_user:
-        #     jid = self.session.contacts.user_legacy_id
         return whatsapp.Actor(  # type:ignore[no-untyped-call]
             JID=jid,
             LID=lid or "",
-            IsMe=self.session.message_is_carbon(self, legacy_msg_id),
+            IsMe=self._session.message_is_carbon(self, legacy_msg_id),
         )
 
     def _set_reply_to(
@@ -309,7 +287,7 @@ class MUC(RecipientMixin, AvatarMixin, LegacyMUC[Participant]):
         xmpp_msg: XMPPMessageProtocol[Participant],
         wa_msg: whatsapp.Message,
     ) -> None:
-        xmpp_msg = cast(MUCMessageProtocol[Participant], xmpp_msg)
+        xmpp_msg = cast(RoomMessageProtocol[Participant], xmpp_msg)
 
         wa_msg.OriginActor.GroupJID = self.legacy_id
 
@@ -324,7 +302,7 @@ class MUC(RecipientMixin, AvatarMixin, LegacyMUC[Participant]):
 
         if not xmpp_msg.reply.to:
             wa_msg.OriginActor.IsMe = False
-            wa_msg.OriginActor.JID = self.session.contacts.user_legacy_id
+            wa_msg.OriginActor.JID = self._session.contacts.user_legacy_id
             return
 
         wa_msg.OriginActor.IsMe = xmpp_msg.reply.to.is_user
@@ -337,40 +315,40 @@ class MUC(RecipientMixin, AvatarMixin, LegacyMUC[Participant]):
             wa_msg.OriginActor.LID = xmpp_msg.reply.to.occupant_id
 
 
-class Bookmarks(LegacyBookmarks[MUC]):
-    session: "Session"
+class Bookmarks(LegacyBookmarks[Room]):
+    _session: Session
 
-    async def fill(self) -> None:
-        groups = self.session.whatsapp.GetGroups()  # type:ignore[no-untyped-call]
+    async def fill(self) -> AsyncIterator[Room]:
+        groups = self._session.whatsapp.GetGroups()  # type:ignore[no-untyped-call]
         for group in groups:
-            muc = await self.by_legacy_id(group.JID, group)
-            await muc.add_to_bookmarks()
+            yield await self.by_wa_group(group)
 
-    async def legacy_id_to_jid_local_part(self, legacy_id: str) -> str:
-        return "#" + legacy_id[: legacy_id.find("@")]
+    async def create(self, legacy_id: str, group: whatsapp.Group | None = None) -> Room:
+        if group is None:
+            for group in self._session.whatsapp.GetGroups():  # type:ignore[no-untyped-call]  # noqa
+                if legacy_id == group.JID:
+                    break
+            else:
+                raise XMPPError("item-not-found", f"Cannot find group {legacy_id}")
+        room = self._create(legacy_id)
+        await room.update_whatsapp_info(group)
+        return room
 
-    async def jid_local_part_to_legacy_id(self, local_part: str) -> str:
-        if not local_part.startswith("#"):
-            raise XMPPError("bad-request", "Invalid group ID, expected '#' prefix")
+    async def by_wa_group(self, group: whatsapp.Group) -> Room:
+        room = await self.get_or_create(group.JID, group)
+        await room.update_whatsapp_info(group)
+        return room
 
-        whatsapp_group_id = (
-            local_part.removeprefix("#") + "@" + whatsapp.DefaultGroupServer
+    async def on_creation_request(self, name: str, legacy_ids: list[str]) -> str:
+        """
+        Creates a WhatsApp group for the given human-readable name and participant list.
+        """
+        group = self._session.whatsapp.CreateGroup(
+            name,
+            go.Slice_string(legacy_ids),  # type:ignore[no-untyped-call]
         )
-
-        if not await self.by_legacy_id(whatsapp_group_id, create=False):
-            raise XMPPError("item-not-found", f"No group found for {whatsapp_group_id}")
-
-        return whatsapp_group_id
-
-    async def rename_anonymous_participants(self, contact: whatsapp.Contact) -> None:
-        if not contact.Name:
-            return
-        for muc in self:
-            participant = await muc.get_participant(
-                occupant_id=contact.Actor.LID, create=False
-            )
-            if participant is not None:
-                participant.nickname = contact.Name
+        muc = await self.get_or_create(group.JID)
+        return muc.legacy_id
 
 
 def replace_whatsapp_mentions(text: str, mapping: dict[str, str]) -> str:
