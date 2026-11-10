@@ -471,12 +471,89 @@ func newMessageEvent(ctx context.Context, client *whatsmeow.Client, evt *events.
 		message = getMessageWithContext(ctx, client, message, e.GetContextInfo())
 	}
 
+	// Business accounts send template, buttons, interactive and list messages, which have no plain
+	// text body: render them as text rather than drop them.
+	if message.Kind == MessagePlain && message.Body == "" {
+		message.Body = getInteractiveFallback(evt.Message)
+	}
+
 	// Ignore obviously invalid messages.
 	if message.Kind == MessagePlain && message.Body == "" {
 		return EventUnknown, nil
 	}
 
 	return EventMessage, &EventPayload{Message: message}
+}
+
+// GetInteractiveFallback renders a template, buttons, interactive or list message, which only business
+// accounts send, as plain text: title, body, footer, then one line per button. It returns "" for any
+// other message.
+func getInteractiveFallback(msg *waE2E.Message) string {
+	var parts, buttons []string
+	var add = func(s ...string) {
+		for _, v := range s {
+			if v = strings.TrimSpace(v); v != "" {
+				parts = append(parts, v)
+			}
+		}
+	}
+
+	if t := msg.GetTemplateMessage(); t != nil {
+		h := t.GetHydratedTemplate()
+		if h == nil {
+			h = t.GetHydratedFourRowTemplate()
+		}
+		if title := h.GetHydratedTitleText(); title != "" {
+			add("*" + title + "*")
+		}
+		add(h.GetHydratedContentText(), h.GetHydratedFooterText())
+		for _, b := range h.GetHydratedButtons() {
+			switch {
+			case b.GetUrlButton() != nil:
+				buttons = append(buttons, labelled(b.GetUrlButton().GetDisplayText(), b.GetUrlButton().GetURL()))
+			case b.GetCallButton() != nil:
+				buttons = append(buttons, labelled(b.GetCallButton().GetDisplayText(), b.GetCallButton().GetPhoneNumber()))
+			case b.GetQuickReplyButton() != nil:
+				buttons = append(buttons, b.GetQuickReplyButton().GetDisplayText())
+			}
+		}
+	} else if b := msg.GetButtonsMessage(); b != nil {
+		add(b.GetText(), b.GetContentText(), b.GetFooterText())
+		for _, btn := range b.GetButtons() {
+			buttons = append(buttons, btn.GetButtonText().GetDisplayText())
+		}
+	} else if i := msg.GetInteractiveMessage(); i != nil {
+		if title := i.GetHeader().GetTitle(); title != "" {
+			add("*" + title + "*")
+		}
+		add(i.GetHeader().GetSubtitle(), i.GetBody().GetText(), i.GetFooter().GetText())
+	} else if l := msg.GetListMessage(); l != nil {
+		if title := l.GetTitle(); title != "" {
+			add("*" + title + "*")
+		}
+		add(l.GetDescription(), l.GetFooterText())
+		for _, sec := range l.GetSections() {
+			for _, row := range sec.GetRows() {
+				buttons = append(buttons, row.GetTitle())
+			}
+		}
+	}
+
+	for _, b := range buttons {
+		if b = strings.TrimSpace(b); b != "" {
+			parts = append(parts, "▸ "+b)
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+// Labelled returns "label: value", or whichever of the two is set.
+func labelled(label, value string) string {
+	label, value = strings.TrimSpace(label), strings.TrimSpace(value)
+	if label == "" || value == "" {
+		return label + value
+	}
+	return label + ": " + value
 }
 
 // GetMessageWithContext processes the given [Message] and applies any context metadata might be
@@ -1093,6 +1170,12 @@ func newEventFromHistory(ctx context.Context, client *whatsmeow.Client, info *wa
 			message.Body = e.GetText()
 		}
 		message = getMessageWithContext(ctx, client, message, e.GetContextInfo())
+	}
+
+	// Business accounts send template, buttons, interactive and list messages, which have no plain
+	// text body: render them as text rather than drop them.
+	if message.Kind == MessagePlain && message.Body == "" {
+		message.Body = getInteractiveFallback(info.GetMessage())
 	}
 
 	// Ignore obviously invalid messages.
