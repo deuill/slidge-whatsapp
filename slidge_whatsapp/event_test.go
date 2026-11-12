@@ -122,3 +122,65 @@ func TestGetInteractiveFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestGetUnsupportedNotice(t *testing.T) {
+	tests := []struct {
+		name string
+		msg  *waE2E.Message
+		want string
+	}{
+		{name: "nil", msg: nil, want: ""},
+		{name: "empty", msg: &waE2E.Message{}, want: ""},
+		{
+			name: "contact card",
+			msg:  &waE2E.Message{ContactMessage: &waE2E.ContactMessage{DisplayName: proto.String("Alice")}},
+			want: "Unsupported WhatsApp message (contact card): open WhatsApp to read it.",
+		},
+		{
+			name: "contact card with context info",
+			msg: &waE2E.Message{
+				ContactMessage:     &waE2E.ContactMessage{},
+				MessageContextInfo: &waE2E.MessageContextInfo{},
+			},
+			want: "Unsupported WhatsApp message (contact card): open WhatsApp to read it.",
+		},
+		{name: "context info only", msg: &waE2E.Message{MessageContextInfo: &waE2E.MessageContextInfo{}}, want: ""},
+		{
+			name: "sender key distribution",
+			msg:  &waE2E.Message{SenderKeyDistributionMessage: &waE2E.SenderKeyDistributionMessage{}},
+			want: "",
+		},
+		{
+			name: "protocol message",
+			msg: &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+				Type: waE2E.ProtocolMessage_EPHEMERAL_SETTING.Enum(),
+			}},
+			want: "",
+		},
+		{name: "poll vote", msg: &waE2E.Message{PollUpdateMessage: &waE2E.PollUpdateMessage{}}, want: ""},
+		{name: "pin", msg: &waE2E.Message{PinInChatMessage: &waE2E.PinInChatMessage{}}, want: ""},
+		{name: "keep in chat", msg: &waE2E.Message{KeepInChatMessage: &waE2E.KeepInChatMessage{}}, want: ""},
+		{
+			name: "ephemeral wrapper",
+			msg:  &waE2E.Message{EphemeralMessage: &waE2E.FutureProofMessage{}},
+			want: "",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := getUnsupportedNotice(tt.msg); got != tt.want {
+				t.Errorf("getUnsupportedNotice() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// A field renamed in a whatsmeow update would silently drop out of the notice.
+func TestUnsupportedKindsExist(t *testing.T) {
+	var fields = (&waE2E.Message{}).ProtoReflect().Descriptor().Fields()
+	for _, k := range unsupportedKinds {
+		if fields.ByJSONName(k.field) == nil {
+			t.Errorf("waE2E.Message has no field %q", k.field)
+		}
+	}
+}

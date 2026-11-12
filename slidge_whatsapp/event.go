@@ -477,6 +477,12 @@ func newMessageEvent(ctx context.Context, client *whatsmeow.Client, evt *events.
 		message.Body = getInteractiveFallback(evt.Message)
 	}
 
+	// Messages someone wrote that can't be rendered here get a notice, rather than vanish while the
+	// sender sees them delivered.
+	if message.Kind == MessagePlain && message.Body == "" {
+		message.Body = getUnsupportedNotice(evt.Message)
+	}
+
 	// Ignore obviously invalid messages.
 	if message.Kind == MessagePlain && message.Body == "" {
 		return EventUnknown, nil
@@ -545,6 +551,42 @@ func getInteractiveFallback(msg *waE2E.Message) string {
 		}
 	}
 	return strings.Join(parts, "\n\n")
+}
+
+// UnsupportedKinds lists the messages a person sends that have no rendering here, by the name of their
+// field in [waE2E.Message], with how the notice names them. Only content people see belongs here: key
+// distribution, protocol, poll vote, pin and other bookkeeping messages are dropped silently.
+var unsupportedKinds = []struct{ field, label string }{
+	{"contactMessage", "contact card"},
+	{"contactsArrayMessage", "contact cards"},
+	{"groupInviteMessage", "group invite"},
+	{"eventMessage", "event"},
+	{"scheduledCallCreationMessage", "scheduled call"},
+	{"productMessage", "product"},
+	{"orderMessage", "order"},
+	{"invoiceMessage", "invoice"},
+	{"sendPaymentMessage", "payment"},
+	{"requestPaymentMessage", "payment request"},
+	{"paymentInviteMessage", "payment invite"},
+	{"highlyStructuredMessage", "template message"},
+	{"stickerPackMessage", "sticker pack"},
+	{"newsletterAdminInviteMessage", "channel admin invite"},
+}
+
+// GetUnsupportedNotice returns a notice telling the user to read the message in WhatsApp, if the message
+// is one of [unsupportedKinds], or "" otherwise.
+func getUnsupportedNotice(msg *waE2E.Message) string {
+	if msg == nil {
+		return ""
+	}
+	var m = msg.ProtoReflect()
+	var fields = m.Descriptor().Fields()
+	for _, k := range unsupportedKinds {
+		if fd := fields.ByJSONName(k.field); fd != nil && m.Has(fd) {
+			return fmt.Sprintf("Unsupported WhatsApp message (%s): open WhatsApp to read it.", k.label)
+		}
+	}
+	return ""
 }
 
 // Labelled returns "label: value", or whichever of the two is set.
@@ -1176,6 +1218,12 @@ func newEventFromHistory(ctx context.Context, client *whatsmeow.Client, info *wa
 	// text body: render them as text rather than drop them.
 	if message.Kind == MessagePlain && message.Body == "" {
 		message.Body = getInteractiveFallback(info.GetMessage())
+	}
+
+	// Messages someone wrote that can't be rendered here get a notice, rather than vanish while the
+	// sender sees them delivered.
+	if message.Kind == MessagePlain && message.Body == "" {
+		message.Body = getUnsupportedNotice(info.GetMessage())
 	}
 
 	// Ignore obviously invalid messages.
