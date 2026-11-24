@@ -1,0 +1,14 @@
+when:
+  event: [push, pull_request]
+  path: ["slidge_whatsapp/**/*.go", "slidge_whatsapp/go.mod", "slidge_whatsapp/go.sum", ".woodpecker/go-test.yaml"]
+
+labels:
+  platform: linux/amd64
+
+steps:
+  go-test:
+    image: docker.io/library/golang:1.26
+    directory: slidge_whatsapp
+    commands:
+      - go vet ./...
+      - go test ./...
