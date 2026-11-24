@@ -471,16 +471,8 @@ func newMessageEvent(ctx context.Context, client *whatsmeow.Client, evt *events.
 		message = getMessageWithContext(ctx, client, message, e.GetContextInfo())
 	}
 
-	// Business accounts send template, buttons, interactive and list messages, which have no plain
-	// text body: render them as text rather than drop them.
 	if message.Kind == MessagePlain && message.Body == "" {
-		message.Body = getInteractiveFallback(evt.Message)
-	}
-
-	// Messages someone wrote that can't be rendered here get a notice, rather than vanish while the
-	// sender sees them delivered.
-	if message.Kind == MessagePlain && message.Body == "" {
-		message.Body = getUnsupportedNotice(evt.Message)
+		message.Body = getFallbackBody(evt.Message)
 	}
 
 	// Ignore obviously invalid messages.
@@ -489,6 +481,17 @@ func newMessageEvent(ctx context.Context, client *whatsmeow.Client, evt *events.
 	}
 
 	return EventMessage, &EventPayload{Message: message}
+}
+
+// GetFallbackBody returns a text body for a message that has none: business accounts' template,
+// buttons, interactive and list messages are rendered as text, and other messages someone wrote that
+// can't be rendered here get a notice, rather than vanish while the sender sees them delivered. It
+// returns "" for anything else.
+func getFallbackBody(msg *waE2E.Message) string {
+	if body := getInteractiveFallback(msg); body != "" {
+		return body
+	}
+	return getUnsupportedNotice(msg)
 }
 
 // GetInteractiveFallback renders a template, buttons, interactive or list message, which only business
@@ -1214,16 +1217,8 @@ func newEventFromHistory(ctx context.Context, client *whatsmeow.Client, info *wa
 		message = getMessageWithContext(ctx, client, message, e.GetContextInfo())
 	}
 
-	// Business accounts send template, buttons, interactive and list messages, which have no plain
-	// text body: render them as text rather than drop them.
 	if message.Kind == MessagePlain && message.Body == "" {
-		message.Body = getInteractiveFallback(info.GetMessage())
-	}
-
-	// Messages someone wrote that can't be rendered here get a notice, rather than vanish while the
-	// sender sees them delivered.
-	if message.Kind == MessagePlain && message.Body == "" {
-		message.Body = getUnsupportedNotice(info.GetMessage())
+		message.Body = getFallbackBody(info.GetMessage())
 	}
 
 	// Ignore obviously invalid messages.
