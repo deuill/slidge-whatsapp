@@ -1,22 +1,23 @@
 package whatsapp
 
 import (
+	"reflect"
 	"testing"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"google.golang.org/protobuf/proto"
 )
 
-func TestGetInteractiveFallback(t *testing.T) {
+func TestGetInteractive(t *testing.T) {
 	tests := []struct {
 		name string
 		msg  *waE2E.Message
-		want string
+		want Interactive
+		ok   bool
 	}{
 		{
 			name: "plain message",
 			msg:  &waE2E.Message{Conversation: proto.String("hello")},
-			want: "",
 		},
 		{
 			name: "template with URL, call and quick reply buttons",
@@ -48,8 +49,17 @@ func TestGetInteractiveFallback(t *testing.T) {
 					},
 				},
 			}},
-			want: "*Your order is ready!*\n\nHello,\n\nCome and pick up order *123*.\n\nYour shop\n\n" +
-				"▸ I'm here: https://example.com/here\n\n▸ Call us: +33100000000\n\n▸ Stop",
+			want: Interactive{
+				Title:  "Your order is ready!",
+				Body:   "Hello,\n\nCome and pick up order *123*.",
+				Footer: "Your shop",
+				Buttons: []InteractiveButton{
+					{Text: "I'm here", URL: "https://example.com/here"},
+					{Text: "Call us", Phone: "+33100000000"},
+					{Text: "Stop"},
+				},
+			},
+			ok: true,
 		},
 		{
 			name: "four-row template without a title",
@@ -60,7 +70,8 @@ func TestGetInteractiveFallback(t *testing.T) {
 					},
 				},
 			}},
-			want: "Body",
+			want: Interactive{Body: "Body"},
+			ok:   true,
 		},
 		{
 			name: "buttons message",
@@ -72,7 +83,12 @@ func TestGetInteractiveFallback(t *testing.T) {
 					{ButtonText: &waE2E.ButtonsMessage_Button_ButtonText{DisplayText: proto.String("No")}},
 				},
 			}},
-			want: "Confirm your appointment?\n\nClinic\n\n▸ Yes\n\n▸ No",
+			want: Interactive{
+				Body:    "Confirm your appointment?",
+				Footer:  "Clinic",
+				Buttons: []InteractiveButton{{Text: "Yes"}, {Text: "No"}},
+			},
+			ok: true,
 		},
 		{
 			name: "interactive message",
@@ -81,7 +97,8 @@ func TestGetInteractiveFallback(t *testing.T) {
 				Body:   &waE2E.InteractiveMessage_Body{Text: proto.String("Your parcel is on its way.")},
 				Footer: &waE2E.InteractiveMessage_Footer{Text: proto.String("Carrier")},
 			}},
-			want: "*Delivery*\n\nYour parcel is on its way.\n\nCarrier",
+			want: Interactive{Title: "Delivery", Body: "Your parcel is on its way.", Footer: "Carrier"},
+			ok:   true,
 		},
 		{
 			name: "list message",
@@ -92,7 +109,12 @@ func TestGetInteractiveFallback(t *testing.T) {
 					Rows: []*waE2E.ListMessage_Row{{Title: proto.String("Pizza")}, {Title: proto.String("Pasta")}},
 				}},
 			}},
-			want: "*Menu*\n\nPick one\n\n▸ Pizza\n\n▸ Pasta",
+			want: Interactive{
+				Title:   "Menu",
+				Body:    "Pick one",
+				Buttons: []InteractiveButton{{Text: "Pizza"}, {Text: "Pasta"}},
+			},
+			ok: true,
 		},
 		{
 			name: "URL button without a label",
@@ -106,24 +128,25 @@ func TestGetInteractiveFallback(t *testing.T) {
 					},
 				},
 			}},
-			want: "Body\n\n▸ https://example.com",
+			want: Interactive{Body: "Body", Buttons: []InteractiveButton{{URL: "https://example.com"}}},
+			ok:   true,
 		},
 		{
 			name: "empty template",
 			msg:  &waE2E.Message{TemplateMessage: &waE2E.TemplateMessage{}},
-			want: "",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := getInteractiveFallback(tt.msg); got != tt.want {
-				t.Errorf("getInteractiveFallback() = %q, want %q", got, tt.want)
+			got, ok := getInteractive(tt.msg)
+			if ok != tt.ok || !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("getInteractive() = %+v, %v, want %+v, %v", got, ok, tt.want, tt.ok)
 			}
 		})
 	}
 }
 
-func TestGetUnsupportedNotice(t *testing.T) {
+func TestGetUnsupportedLabel(t *testing.T) {
 	tests := []struct {
 		name string
 		msg  *waE2E.Message
@@ -134,7 +157,7 @@ func TestGetUnsupportedNotice(t *testing.T) {
 		{
 			name: "contact card",
 			msg:  &waE2E.Message{ContactMessage: &waE2E.ContactMessage{DisplayName: proto.String("Alice")}},
-			want: "Unsupported WhatsApp message (contact card): open WhatsApp to read it.",
+			want: "contact card",
 		},
 		{
 			name: "contact card with context info",
@@ -142,7 +165,12 @@ func TestGetUnsupportedNotice(t *testing.T) {
 				ContactMessage:     &waE2E.ContactMessage{},
 				MessageContextInfo: &waE2E.MessageContextInfo{},
 			},
-			want: "Unsupported WhatsApp message (contact card): open WhatsApp to read it.",
+			want: "contact card",
+		},
+		{
+			name: "business message without text",
+			msg:  &waE2E.Message{InteractiveMessage: &waE2E.InteractiveMessage{}},
+			want: "business message",
 		},
 		{name: "context info only", msg: &waE2E.Message{MessageContextInfo: &waE2E.MessageContextInfo{}}, want: ""},
 		{
@@ -168,8 +196,8 @@ func TestGetUnsupportedNotice(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := getUnsupportedNotice(tt.msg); got != tt.want {
-				t.Errorf("getUnsupportedNotice() = %q, want %q", got, tt.want)
+			if got := getUnsupportedLabel(tt.msg); got != tt.want {
+				t.Errorf("getUnsupportedLabel() = %q, want %q", got, tt.want)
 			}
 		})
 	}

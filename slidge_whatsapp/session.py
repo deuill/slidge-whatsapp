@@ -145,6 +145,8 @@ class Session(BaseSession[Roster, Bookmarks]):
                 await self.on_wa_call(event.Call)
             case whatsapp.EventAvatar:
                 await self.on_wa_avatar(event.Avatar)
+            case whatsapp.EventUnsupported:
+                await self.on_wa_unsupported(event.Unsupported)
             case _:
                 self.log.warning("No handler for event of kind %s", event_kind)
 
@@ -244,7 +246,7 @@ class Session(BaseSession[Roster, Bookmarks]):
             warnings.warn(f"Ignoring a call: {call}")
             return
         contact = await self.contacts.by_legacy_id(call.Actor.JID)
-        text = f"from {contact.name or 'tel:' + str(contact.jid.local)} (xmpp:{contact.jid.bare})"
+        text = f"from {_contact_label(contact)}"
         if call.State == whatsapp.CallIncoming:
             text = "Incoming call " + text
         elif call.State == whatsapp.CallMissed:
@@ -255,6 +257,24 @@ class Session(BaseSession[Roster, Bookmarks]):
             call_at = datetime.fromtimestamp(call.Timestamp, tz=UTC)
             text = text + f" at {call_at}"
         self.send_gateway_message(text)
+
+    async def on_wa_unsupported(self, unsupported: whatsapp.Unsupported) -> None:
+        try:
+            actor, muc = await self.__get_contact_or_participant(
+                unsupported.Chat, unsupported.Actor
+            )
+        except ValueError:
+            warnings.warn(f"Ignoring an unsupported message: {unsupported}")
+            return
+        text = f"Unsupported WhatsApp message ({unsupported.Label}) from "
+        if muc is None:
+            text += _contact_label(actor)
+        else:
+            text += f"{actor.name} in {_muc_label(muc)}"
+        if unsupported.Timestamp > 0:
+            sent_at = datetime.fromtimestamp(unsupported.Timestamp, tz=UTC)
+            text += f" at {sent_at}"
+        self.send_gateway_message(text + ": open WhatsApp to read it.")
 
     async def on_wa_message(self, message: whatsapp.Message) -> None:
         """
@@ -279,9 +299,8 @@ class Session(BaseSession[Roster, Bookmarks]):
         actor.online(last_seen=datetime.now())
         if message.GroupInvite.JID:
             muc = await self.bookmarks.by_legacy_id(message.GroupInvite.JID)
-            muc_name = f"{muc.name} xmpp:{url_quote(muc.jid.user)}@{muc.jid.server}"
             self.send_gateway_message(
-                f"Received group invite for {muc_name} from {actor.name}, auto-joining…"
+                f"Received group invite for {_muc_label(muc)} from {actor.name}, auto-joining…"
             )
 
         match message.Kind:
@@ -297,6 +316,8 @@ class Session(BaseSession[Roster, Bookmarks]):
                 await self.on_wa_msg_attachment(message, actor, muc)
             case whatsapp.MessagePoll:
                 await self.on_wa_msg_poll(message, actor, muc)
+            case whatsapp.MessageInteractive:
+                await self.on_wa_msg_interactive(message, actor, muc)
 
         for receipt in message.Receipts:
             await self.on_wa_receipt(receipt)
@@ -379,6 +400,17 @@ class Session(BaseSession[Roster, Bookmarks]):
             body = body + f"\n☐ {option.Title}"
         actor.send_text(
             body=body,
+            legacy_msg_id=message.ID,
+            reply_to=await self.__get_reply_to(message, muc),
+            when=self.__get_timestamp(message),
+            carbon=message.Actor.IsMe,
+        )
+
+    async def on_wa_msg_interactive(
+        self, message: whatsapp.Message, actor: Contact | Participant, muc: MUC | None
+    ) -> None:
+        actor.send_text(
+            body=_format_interactive(message.Interactive),
             legacy_msg_id=message.ID,
             reply_to=await self.__get_reply_to(message, muc),
             when=self.__get_timestamp(message),
@@ -668,6 +700,35 @@ def make_sync[**P, T](
         return future.result()
 
     return wrapper
+
+
+def _contact_label(contact: Contact | Participant) -> str:
+    return (
+        f"{contact.name or 'tel:' + str(contact.jid.local)} (xmpp:{contact.jid.bare})"
+    )
+
+
+def _muc_label(muc: MUC) -> str:
+    return f"{muc.name} xmpp:{url_quote(muc.jid.user)}@{muc.jid.server}"
+
+
+def _format_interactive(interactive: whatsapp.Interactive) -> str:
+    """
+    Render a business template, buttons, interactive or list message as plain text: title, subtitle,
+    body, footer, then one line per button.
+    """
+    blocks = []
+    if interactive.Title:
+        blocks.append(f"*{interactive.Title}*")
+    blocks.extend(
+        part
+        for part in (interactive.Subtitle, interactive.Body, interactive.Footer)
+        if part
+    )
+    for button in interactive.Buttons:
+        label = ": ".join(p for p in (button.Text, button.URL or button.Phone) if p)
+        blocks.append(f"▸ {label}")
+    return "\n\n".join(blocks)
 
 
 def _get_link_previews(preview: whatsapp.Preview) -> list[SlidgeLinkPreview]:

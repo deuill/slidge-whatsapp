@@ -40,6 +40,7 @@ const (
 	EventGroup
 	EventCall
 	EventAvatar
+	EventUnsupported
 )
 
 // EventPayload represents the collected payloads for all event types handled by the overarching
@@ -58,6 +59,7 @@ type EventPayload struct {
 	Group        Group
 	Call         Call
 	Avatar       Avatar
+	Unsupported  Unsupported
 }
 
 // HandleEventFunc represents a handler for incoming events sent to the Python adapter, accepting an
@@ -216,6 +218,7 @@ const (
 	MessageReaction
 	MessageAttachment
 	MessagePoll
+	MessageInteractive
 )
 
 // A Message represents one of many kinds of bidirectional communication payloads, for example, a
@@ -236,6 +239,7 @@ type Message struct {
 	Preview     Preview      // A short description for the URL provided in the message body, if any.
 	Location    Location     // The location metadata for messages, if any.
 	Poll        Poll         // The multiple-choice poll contained in the message, if any.
+	Interactive Interactive  // The business template, buttons, interactive or list message, if any.
 	Album       Album        // The image album message, if any.
 	GroupInvite Group        // Group information for the invite group included in this message, if any.
 	MentionJIDs []string     // A list of JIDs mentioned in this message, if any.
@@ -314,6 +318,23 @@ type Poll struct {
 // A PollOption represents an individual choice within a broader poll.
 type PollOption struct {
 	Title string // The human-readable name for the poll option.
+}
+
+// An Interactive represents a template, buttons, interactive or list message, which only business
+// accounts send. Buttons cannot be pressed here, so they are given for display only.
+type Interactive struct {
+	Title    string              // The heading of the message, if any.
+	Subtitle string              // The secondary heading of the message, if any.
+	Body     string              // The main text of the message.
+	Footer   string              // The small print at the bottom of the message, if any.
+	Buttons  []InteractiveButton // The buttons or list rows offered by the message.
+}
+
+// An InteractiveButton represents a single button or list row within an [Interactive] message.
+type InteractiveButton struct {
+	Text  string // The label of the button.
+	URL   string // The URL opened by the button, for URL buttons.
+	Phone string // The phone number called by the button, for call buttons.
 }
 
 // A Album message represents a collection of media files, typically images and videos.
@@ -422,6 +443,13 @@ func newMessageEvent(ctx context.Context, client *whatsmeow.Client, evt *events.
 		return EventMessage, &EventPayload{Message: message}
 	}
 
+	// Handle business template, buttons, interactive and list messages.
+	if i, ok := getInteractive(evt.Message); ok {
+		message.Kind = MessageInteractive
+		message.Interactive = i
+		return EventMessage, &EventPayload{Message: message}
+	}
+
 	// Handle "album" messages, denoting a grouping of media messages to follow.
 	if a := evt.Message.GetAlbumMessage(); a != nil {
 		message.Album = Album{
@@ -471,8 +499,17 @@ func newMessageEvent(ctx context.Context, client *whatsmeow.Client, evt *events.
 		message = getMessageWithContext(ctx, client, message, e.GetContextInfo())
 	}
 
-	if message.Kind == MessagePlain && message.Body == "" {
-		message.Body = getFallbackBody(evt.Message)
+	// Notify about messages someone wrote that cannot be rendered here, unless they were sent from
+	// this very account, in which case they have already been seen.
+	if message.Kind == MessagePlain && message.Body == "" && !message.Actor.IsMe {
+		if label := getUnsupportedLabel(evt.Message); label != "" {
+			return EventUnsupported, &EventPayload{Unsupported: Unsupported{
+				Actor:     message.Actor,
+				Chat:      message.Chat,
+				Label:     label,
+				Timestamp: message.Timestamp,
+			}}
+		}
 	}
 
 	// Ignore obviously invalid messages.
@@ -483,77 +520,80 @@ func newMessageEvent(ctx context.Context, client *whatsmeow.Client, evt *events.
 	return EventMessage, &EventPayload{Message: message}
 }
 
-// GetFallbackBody returns a text body for a message that has none: business accounts' template,
-// buttons, interactive and list messages are rendered as text, and other messages someone wrote that
-// can't be rendered here get a notice, rather than vanish while the sender sees them delivered. It
-// returns "" for anything else.
-func getFallbackBody(msg *waE2E.Message) string {
-	if body := getInteractiveFallback(msg); body != "" {
-		return body
-	}
-	return getUnsupportedNotice(msg)
-}
-
-// GetInteractiveFallback renders a template, buttons, interactive or list message, which only business
-// accounts send, as plain text: title, body, footer, then one line per button. It returns "" for any
-// other message.
-func getInteractiveFallback(msg *waE2E.Message) string {
-	var parts, buttons []string
-	var add = func(s ...string) {
-		for _, v := range s {
-			if v = strings.TrimSpace(v); v != "" {
-				parts = append(parts, v)
-			}
-		}
-	}
+// GetInteractive returns the content of a template, buttons, interactive or list message, which only
+// business accounts send. It returns false for any other message, or if the message has no content.
+func getInteractive(msg *waE2E.Message) (Interactive, bool) {
+	var i Interactive
 
 	if t := msg.GetTemplateMessage(); t != nil {
 		h := t.GetHydratedTemplate()
 		if h == nil {
 			h = t.GetHydratedFourRowTemplate()
 		}
-		if title := h.GetHydratedTitleText(); title != "" {
-			add("*" + title + "*")
-		}
-		add(h.GetHydratedContentText(), h.GetHydratedFooterText())
+		i.Title = h.GetHydratedTitleText()
+		i.Body = h.GetHydratedContentText()
+		i.Footer = h.GetHydratedFooterText()
 		for _, b := range h.GetHydratedButtons() {
 			switch {
 			case b.GetUrlButton() != nil:
-				buttons = append(buttons, labelled(b.GetUrlButton().GetDisplayText(), b.GetUrlButton().GetURL()))
+				i.Buttons = append(i.Buttons, InteractiveButton{
+					Text: b.GetUrlButton().GetDisplayText(),
+					URL:  b.GetUrlButton().GetURL(),
+				})
 			case b.GetCallButton() != nil:
-				buttons = append(buttons, labelled(b.GetCallButton().GetDisplayText(), b.GetCallButton().GetPhoneNumber()))
+				i.Buttons = append(i.Buttons, InteractiveButton{
+					Text:  b.GetCallButton().GetDisplayText(),
+					Phone: b.GetCallButton().GetPhoneNumber(),
+				})
 			case b.GetQuickReplyButton() != nil:
-				buttons = append(buttons, b.GetQuickReplyButton().GetDisplayText())
+				i.Buttons = append(i.Buttons, InteractiveButton{Text: b.GetQuickReplyButton().GetDisplayText()})
 			}
 		}
 	} else if b := msg.GetButtonsMessage(); b != nil {
-		add(b.GetText(), b.GetContentText(), b.GetFooterText())
+		i.Title = b.GetText()
+		i.Body = b.GetContentText()
+		i.Footer = b.GetFooterText()
 		for _, btn := range b.GetButtons() {
-			buttons = append(buttons, btn.GetButtonText().GetDisplayText())
+			i.Buttons = append(i.Buttons, InteractiveButton{Text: btn.GetButtonText().GetDisplayText()})
 		}
-	} else if i := msg.GetInteractiveMessage(); i != nil {
-		if title := i.GetHeader().GetTitle(); title != "" {
-			add("*" + title + "*")
-		}
-		add(i.GetHeader().GetSubtitle(), i.GetBody().GetText(), i.GetFooter().GetText())
+	} else if m := msg.GetInteractiveMessage(); m != nil {
+		i.Title = m.GetHeader().GetTitle()
+		i.Subtitle = m.GetHeader().GetSubtitle()
+		i.Body = m.GetBody().GetText()
+		i.Footer = m.GetFooter().GetText()
 	} else if l := msg.GetListMessage(); l != nil {
-		if title := l.GetTitle(); title != "" {
-			add("*" + title + "*")
-		}
-		add(l.GetDescription(), l.GetFooterText())
+		i.Title = l.GetTitle()
+		i.Body = l.GetDescription()
+		i.Footer = l.GetFooterText()
 		for _, sec := range l.GetSections() {
 			for _, row := range sec.GetRows() {
-				buttons = append(buttons, row.GetTitle())
+				i.Buttons = append(i.Buttons, InteractiveButton{Text: row.GetTitle()})
 			}
 		}
+	} else {
+		return Interactive{}, false
 	}
 
-	for _, b := range buttons {
-		if b = strings.TrimSpace(b); b != "" {
-			parts = append(parts, "▸ "+b)
+	i.Title = strings.TrimSpace(i.Title)
+	i.Subtitle = strings.TrimSpace(i.Subtitle)
+	i.Body = strings.TrimSpace(i.Body)
+	i.Footer = strings.TrimSpace(i.Footer)
+
+	var buttons []InteractiveButton
+	for _, b := range i.Buttons {
+		b.Text = strings.TrimSpace(b.Text)
+		b.URL = strings.TrimSpace(b.URL)
+		b.Phone = strings.TrimSpace(b.Phone)
+		if b != (InteractiveButton{}) {
+			buttons = append(buttons, b)
 		}
 	}
-	return strings.Join(parts, "\n\n")
+	i.Buttons = buttons
+
+	if i.Title == "" && i.Subtitle == "" && i.Body == "" && i.Footer == "" && len(i.Buttons) == 0 {
+		return Interactive{}, false
+	}
+	return i, true
 }
 
 // UnsupportedKinds lists the messages a person sends that have no rendering here, by the name of their
@@ -574,11 +614,16 @@ var unsupportedKinds = []struct{ field, label string }{
 	{"highlyStructuredMessage", "template message"},
 	{"stickerPackMessage", "sticker pack"},
 	{"newsletterAdminInviteMessage", "channel admin invite"},
+	// Business messages land here only when [getInteractive] found no text in them.
+	{"templateMessage", "business message"},
+	{"buttonsMessage", "business message"},
+	{"interactiveMessage", "business message"},
+	{"listMessage", "business message"},
 }
 
-// GetUnsupportedNotice returns a notice telling the user to read the message in WhatsApp, if the message
-// is one of [unsupportedKinds], or "" otherwise.
-func getUnsupportedNotice(msg *waE2E.Message) string {
+// GetUnsupportedLabel returns how the notice names the message, if it is one of [unsupportedKinds], or
+// "" otherwise.
+func getUnsupportedLabel(msg *waE2E.Message) string {
 	if msg == nil {
 		return ""
 	}
@@ -586,19 +631,10 @@ func getUnsupportedNotice(msg *waE2E.Message) string {
 	var fields = m.Descriptor().Fields()
 	for _, k := range unsupportedKinds {
 		if fd := fields.ByJSONName(k.field); fd != nil && m.Has(fd) {
-			return fmt.Sprintf("Unsupported WhatsApp message (%s): open WhatsApp to read it.", k.label)
+			return k.label
 		}
 	}
 	return ""
-}
-
-// Labelled returns "label: value", or whichever of the two is set.
-func labelled(label, value string) string {
-	label, value = strings.TrimSpace(label), strings.TrimSpace(value)
-	if label == "" || value == "" {
-		return label + value
-	}
-	return label + ": " + value
 }
 
 // GetMessageWithContext processes the given [Message] and applies any context metadata might be
@@ -1208,6 +1244,13 @@ func newEventFromHistory(ctx context.Context, client *whatsmeow.Client, info *wa
 		message.Receipts = append(message.Receipts, receipt)
 	}
 
+	// Handle business template, buttons, interactive and list messages.
+	if i, ok := getInteractive(info.GetMessage()); ok {
+		message.Kind = MessageInteractive
+		message.Interactive = i
+		return EventMessage, &EventPayload{Message: message}
+	}
+
 	// Get extended information from message, if available. Extended messages typically represent
 	// messages with additional context, such as replies, forwards, etc.
 	if e := info.GetMessage().GetExtendedTextMessage(); e != nil {
@@ -1215,10 +1258,6 @@ func newEventFromHistory(ctx context.Context, client *whatsmeow.Client, info *wa
 			message.Body = e.GetText()
 		}
 		message = getMessageWithContext(ctx, client, message, e.GetContextInfo())
-	}
-
-	if message.Kind == MessagePlain && message.Body == "" {
-		message.Body = getFallbackBody(info.GetMessage())
 	}
 
 	// Ignore obviously invalid messages.
@@ -1498,6 +1537,15 @@ func callStateFromReason(reason string) CallState {
 	default:
 		return CallUnknown
 	}
+}
+
+// An Unsupported represents a message someone wrote that cannot be rendered here, such as a contact
+// card; it is only reported so the user can be told to read it in WhatsApp.
+type Unsupported struct {
+	Actor     Actor  // Identifies who sent the message.
+	Chat      Chat   // The JID of the group or contact.
+	Label     string // The human-readable name of the kind of message, for example "contact card".
+	Timestamp int64  // The Unix timestamp denoting when the message was created.
 }
 
 // A Call represents an incoming or outgoing voice/video call made over WhatsApp. Full support for
