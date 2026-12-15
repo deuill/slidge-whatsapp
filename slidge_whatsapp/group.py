@@ -18,18 +18,18 @@ from slidge.util.types import (
 from slixmpp.exceptions import XMPPError
 from typing_extensions import TypedDict
 
+from .contact import Contact
 from .generated import go, whatsapp
 from .mixins import AvatarMixin, RecipientMixin, strip_quote_prefix
 
 if TYPE_CHECKING:
-    from .contact import Contact
     from .session import Session
 
 
 _last_seen = cast(property, PresenceMixin.last_seen)  # ty:ignore
 
 
-class Participant(LegacyParticipant["Contact"]):
+class Participant(LegacyParticipant[Contact]):
     _room: Room
     _session: Session
 
@@ -64,15 +64,18 @@ class Participant(LegacyParticipant["Contact"]):
     def lid(self) -> str:
         return self.occupant_id.removesuffix("@lid")
 
-    async def on_set_affiliation(  # type:ignore[override]  # ty:ignore[invalid-method-override]
+    async def on_set_affiliation(
         self,
-        contact: Contact,
         affiliation: MucAffiliation,
         reason: str | None,
         nickname: str | None,
     ) -> None:
+        if self.contact is None:
+            raise XMPPError(
+                "bad-request", "cannot set affiliation, no contact for participant"
+            )
         if affiliation == "member":
-            participant = self._room.participants.get_by_contact(contact)
+            participant = self._room.participants.get_by_contact(self.contact)
             if participant is None or participant.affiliation in ("outcast", "none"):
                 action = whatsapp.GroupParticipantActionAdd
             elif participant.affiliation == "member":
@@ -89,11 +92,11 @@ class Participant(LegacyParticipant["Contact"]):
                 f"You can't make a participant '{affiliation}' in WhatsApp",
             )
         self._session.whatsapp.UpdateGroupParticipants(
-            contact.legacy_id,
+            self.contact.legacy_id,
             whatsapp.Slice_whatsapp_GroupParticipant(  # type:ignore[no-untyped-call]
                 [
                     whatsapp.GroupParticipant(  # type:ignore[no-untyped-call]
-                        Actor=whatsapp.Actor(JID=contact.legacy_id),  # type:ignore[no-untyped-call]
+                        Actor=whatsapp.Actor(JID=self.contact.legacy_id),  # type:ignore[no-untyped-call]
                         Action=action,
                     )
                 ]
@@ -116,8 +119,6 @@ class Room(  # ty:ignore
     HAS_DESCRIPTION = False
     REACTIONS_SINGLE_EMOJI = True
     _ALL_INFO_FILLED_ON_STARTUP = True
-
-    _history_requested: bool = False
 
     @property
     def history_requested(self) -> bool:
@@ -167,12 +168,12 @@ class Room(  # ty:ignore
                 f"Cannot reply to anonymous participant? {message.author_resource!r}",
             )
         _, legacy_id = self.xmpp.localpart_to_legacy_id(message.author_jid_localpart)
-        wa_contact = self._session.contacts.get(legacy_id)
-        if wa_contact is None:
+        contact = self._session.contacts.get(legacy_id)
+        if contact is None:
             raise XMPPError("internal-server-error", f"No contact? {legacy_id!r}")
-        if wa_contact.lid is None:
+        if contact.lid is None:
             raise XMPPError("internal-server-error", f"No LID? {legacy_id!r}")
-        return wa_contact.lid
+        return contact.lid
 
     async def update_whatsapp_info(self, info: whatsapp.Group) -> None:
         """
@@ -339,7 +340,9 @@ class Bookmarks(LegacyBookmarks[Room]):
         await room.update_whatsapp_info(group)
         return room
 
-    async def on_creation_request(self, name: str, legacy_ids: list[str]) -> str:
+    async def on_creation_request(
+        self, name: str, legacy_ids: list[str], space_id: str | None, private: bool
+    ) -> str:
         """
         Creates a WhatsApp group for the given human-readable name and participant list.
         """

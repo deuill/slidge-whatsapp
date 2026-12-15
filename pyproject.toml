@@ -108,6 +108,7 @@ files = ["slidge_whatsapp"]
 exclude = [
   "tests",
   "slidge_whatsapp/generated",
+  "slidge_whatsapp/vendor",
 ]
 check_untyped_defs = true
 strict = true

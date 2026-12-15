@@ -177,11 +177,11 @@ class Session(
             message += f"\nReason: {logged_out.Reason}"
         self.send_gateway_message(message)
         self.send_gateway_status("Logged out", show="away")
-        for muc in self.rooms:
+        for room in self.rooms:
             # When we are logged out, the initial history sync may not completely
             # cover the "hole" between logout and re-pair, so we want to request
             # more history.
-            muc.history_requested = False
+            room.history_requested = False
 
     async def on_wa_contact(self, wa_contact: whatsapp.Contact) -> None:
         if wa_contact.Actor.JID:
@@ -202,7 +202,9 @@ class Session(
             # We currently have no way to map those, so let's ignore them.
             return
 
-        contact, _muc = await self.__get_contact_or_participant(state.Chat, state.Actor)
+        contact, _room = await self.__get_contact_or_participant(
+            state.Chat, state.Actor
+        )
         if state.Kind == whatsapp.ChatStateComposing:
             contact.composing()
             contact.last_seen = datetime.now()
@@ -214,7 +216,7 @@ class Session(
         Handle incoming delivered/read receipt, as propagated by the WhatsApp adapter.
         """
         try:
-            contact, _muc = await self.__get_contact_or_participant(
+            contact, _room = await self.__get_contact_or_participant(
                 receipt.Chat, receipt.Actor
             )
         except ValueError:
@@ -246,17 +248,17 @@ class Session(
 
     async def on_wa_unsupported(self, unsupported: whatsapp.Unsupported) -> None:
         try:
-            actor, muc = await self.__get_contact_or_participant(
+            actor, room = await self.__get_contact_or_participant(
                 unsupported.Chat, unsupported.Actor
             )
         except ValueError:
             warnings.warn(f"Ignoring an unsupported message: {unsupported}")
             return
         text = f"Unsupported WhatsApp message ({unsupported.Label}) from "
-        if muc is None:
+        if room is None:
             text += _contact_label(actor)
         else:
-            text += f"{actor.name} in {_muc_label(muc)}"
+            text += f"{actor.name} in {_room_label(room)}"
         if unsupported.Timestamp > 0:
             sent_at = datetime.fromtimestamp(unsupported.Timestamp, tz=UTC)
             text += f" at {sent_at}"
@@ -279,31 +281,31 @@ class Session(
             # we fill our MAM table with (hopefully just a few) duplicate rows for all reactions, receipts,
             # displayed markers, retractions and corrections.
             return
-        actor, muc = await self.__get_contact_or_participant(
+        actor, room = await self.__get_contact_or_participant(
             message.Chat, message.Actor
         )
         actor.last_seen = datetime.now()
         if message.GroupInvite.JID:
-            muc = await self.bookmarks.by_legacy_id(message.GroupInvite.JID)
+            room = await self.rooms.get_or_create(message.GroupInvite.JID)
             self.send_gateway_message(
-                f"Received group invite for {_muc_label(muc)} from {actor.name}, auto-joining…"
+                f"Received group invite for {_room_label(room)} from {actor.name}, auto-joining…"
             )
 
         match message.Kind:
             case whatsapp.MessagePlain:
-                await self.on_wa_msg_plain(message, actor, muc)
+                await self.on_wa_msg_plain(message, actor, room)
             case whatsapp.MessageEdit:
-                await self.on_wa_msg_edit(message, actor, muc)
+                await self.on_wa_msg_edit(message, actor, room)
             case whatsapp.MessageRevoke:
-                await self.on_wa_msg_revoke(message, actor, muc)
+                await self.on_wa_msg_revoke(message, actor, room)
             case whatsapp.MessageReaction:
-                await self.on_wa_msg_reaction(message, actor, muc)
+                await self.on_wa_msg_reaction(message, actor, room)
             case whatsapp.MessageAttachment:
-                await self.on_wa_msg_attachment(message, actor, muc)
+                await self.on_wa_msg_attachment(message, actor, room)
             case whatsapp.MessagePoll:
-                await self.on_wa_msg_poll(message, actor, muc)
+                await self.on_wa_msg_poll(message, actor, room)
             case whatsapp.MessageInteractive:
-                await self.on_wa_msg_interactive(message, actor, muc)
+                await self.on_wa_msg_interactive(message, actor, room)
 
         for receipt in message.Receipts:
             await self.on_wa_receipt(receipt)
@@ -318,26 +320,26 @@ class Session(
         )
 
     async def on_wa_msg_plain(
-        self, message: whatsapp.Message, actor: Contact | Participant, muc: Room | None
+        self, message: whatsapp.Message, actor: Contact | Participant, room: Room | None
     ) -> None:
         actor.send_text(
-            body=await self.__get_body(message, muc),
+            body=await self.__get_body(message, room),
             legacy_msg_id=message.ID,
             when=self.__get_timestamp(message),
-            reply_to=await self.__get_reply_to(message, muc),
+            reply_to=await self.__get_reply_to(message, room),
             carbon=message.Actor.IsMe,
             link_previews=_get_link_previews(message.Preview),
         )
 
     async def on_wa_msg_attachment(
-        self, message: whatsapp.Message, actor: Contact | Participant, muc: Room | None
+        self, message: whatsapp.Message, actor: Contact | Participant, room: Room | None
     ) -> None:
-        attachments = await Attachment.convert_list(message.Attachments, muc)
+        attachments = await Attachment.convert_list(message.Attachments, room)
         try:
             await actor.send_files(
                 attachments=attachments,
                 legacy_msg_id=message.ID,
-                reply_to=await self.__get_reply_to(message, muc),
+                reply_to=await self.__get_reply_to(message, room),
                 when=self.__get_timestamp(message),
                 carbon=message.Actor.IsMe,
             )
@@ -352,34 +354,37 @@ class Session(
                         self.log.exception("Unlinking attachment tempfile failed.")
 
     async def on_wa_msg_edit(
-        self, message: whatsapp.Message, actor: Contact | Participant, muc: Room | None
+        self, message: whatsapp.Message, actor: Contact | Participant, room: Room | None
     ) -> None:
         actor.correct(
             legacy_msg_id=message.ReferenceID,
             new_text=message.Body,
-            reply_to=await self.__get_reply_to(message, muc),
+            reply_to=await self.__get_reply_to(message, room),
             when=self.__get_timestamp(message),
             carbon=message.Actor.IsMe,
             correction_event_id=message.ID,
         )
 
     async def on_wa_msg_revoke(
-        self, message: whatsapp.Message, actor: Contact | Participant, muc: Room | None
+        self, message: whatsapp.Message, actor: Contact | Participant, room: Room | None
     ) -> None:
-        if muc is None or message.OriginActor.JID == message.Actor.JID:
+        if room is None or message.OriginActor.JID == message.Actor.JID:
             actor.retract(legacy_msg_id=message.ID, carbon=message.Actor.IsMe)
         else:
             assert isinstance(actor, Participant)
             actor.moderate(legacy_msg_id=message.ID)
 
     async def on_wa_msg_reaction(
-        self, message: whatsapp.Message, actor: Contact | Participant, _muc: Room | None
+        self,
+        message: whatsapp.Message,
+        actor: Contact | Participant,
+        _room: Room | None,
     ) -> None:
         emojis = [message.Body] if message.Body else []
         actor.react(legacy_msg_id=message.ID, emojis=emojis, carbon=message.Actor.IsMe)
 
     async def on_wa_msg_poll(
-        self, message: whatsapp.Message, actor: Contact | Participant, muc: Room | None
+        self, message: whatsapp.Message, actor: Contact | Participant, room: Room | None
     ) -> None:
         body = f"🗳 {message.Poll.Title}"
         for option in message.Poll.Options:
@@ -387,18 +392,18 @@ class Session(
         actor.send_text(
             body=body,
             legacy_msg_id=message.ID,
-            reply_to=await self.__get_reply_to(message, muc),
+            reply_to=await self.__get_reply_to(message, room),
             when=self.__get_timestamp(message),
             carbon=message.Actor.IsMe,
         )
 
     async def on_wa_msg_interactive(
-        self, message: whatsapp.Message, actor: Contact | Participant, muc: MUC | None
+        self, message: whatsapp.Message, actor: Contact | Participant, room: Room | None
     ) -> None:
         actor.send_text(
             body=_format_interactive(message.Interactive),
             legacy_msg_id=message.ID,
-            reply_to=await self.__get_reply_to(message, muc),
+            reply_to=await self.__get_reply_to(message, room),
             when=self.__get_timestamp(message),
             carbon=message.Actor.IsMe,
         )
@@ -506,11 +511,11 @@ class Session(
         return f"Connected as {self.user_phone}"
 
     async def __get_body(
-        self, message: whatsapp.Message, muc: Room | None = None
+        self, message: whatsapp.Message, room: Room | None = None
     ) -> str:
         body: str = message.Body
-        if muc:
-            body = await muc.replace_mentions(body)
+        if room:
+            body = await room.replace_mentions(body)
         if message.Location.Latitude != 0 or message.Location.Longitude != 0:
             body = f"geo:{message.Location.Latitude:f},{message.Location.Longitude:f}"
             if message.Location.Accuracy > 0:
@@ -527,7 +532,7 @@ class Session(
         return body
 
     async def __get_reply_to(
-        self, message: whatsapp.Message, muc: Room | None = None
+        self, message: whatsapp.Message, room: Room | None = None
     ) -> MessageReference | None:
         if not message.ReplyID:
             return None
@@ -535,14 +540,14 @@ class Session(
             legacy_id=message.ReplyID,
             body=(
                 message.ReplyBody
-                if muc is None
-                else await muc.replace_mentions(message.ReplyBody)
+                if room is None
+                else await room.replace_mentions(message.ReplyBody)
             ),
         )
         if self.contacts.user_legacy_id == message.OriginActor.JID:
             reply_to.author = "user"
         else:
-            reply_to.author, _muc = await self.__get_contact_or_participant(
+            reply_to.author, _room = await self.__get_contact_or_participant(
                 message.Chat, message.OriginActor
             )
         return reply_to
@@ -564,17 +569,19 @@ class Session(
         Return either a Contact or a Participant instance for the given contact and group JIDs.
         """
         if chat.IsGroup:
-            muc = await self.rooms.get_or_create(chat.JID)
+            room = await self.rooms.get_or_create(chat.JID)
             if actor.IsMe:
-                return muc.participants.get_user(), muc
+                return room.participants.get_user(), room
             elif actor.JID:
                 return (
-                    await muc.participants.get_or_create_by_legacy_id(actor.JID),
-                    muc,
+                    await room.participants.get_or_create_by_legacy_id(actor.JID),
+                    room,
                 )
             else:
                 assert actor.LID
-                return await muc.participants.get_or_create_by_legacy_id(actor.LID), muc
+                return await room.participants.get_or_create_by_legacy_id(
+                    actor.LID
+                ), room
         elif not actor.JID:
             raise ValueError("Contact for anonymous JID")
         else:
@@ -584,19 +591,21 @@ class Session(
 class Attachment(LegacyAttachment):
     @staticmethod
     async def convert_list(
-        attachments: list[whatsapp.Attachment], muc: Room | None = None
+        attachments: list[whatsapp.Attachment], room: Room | None = None
     ) -> list[Attachment]:
-        return [await Attachment.convert(attachment, muc) for attachment in attachments]
+        return [
+            await Attachment.convert(attachment, room) for attachment in attachments
+        ]
 
     @staticmethod
     async def convert(
-        wa_attachment: whatsapp.Attachment, muc: Room | None = None
+        wa_attachment: whatsapp.Attachment, room: Room | None = None
     ) -> Attachment:
         content_type = wa_attachment.MIME
         caption = (
             wa_attachment.Caption
-            if muc is None
-            else await muc.replace_mentions(wa_attachment.Caption)
+            if room is None
+            else await room.replace_mentions(wa_attachment.Caption)
         )
         name = wa_attachment.Filename
         data = bytes(wa_attachment.Data) if wa_attachment.Data else None
@@ -677,8 +686,8 @@ def _contact_label(contact: Contact | Participant) -> str:
     )
 
 
-def _muc_label(muc: MUC) -> str:
-    return f"{muc.name} xmpp:{url_quote(muc.jid.user)}@{muc.jid.server}"
+def _room_label(room: Room) -> str:
+    return f"{room.name} xmpp:{url_quote(room.jid.user)}@{room.jid.server}"
 
 
 def _format_interactive(interactive: whatsapp.Interactive) -> str:
