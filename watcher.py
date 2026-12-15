@@ -18,7 +18,7 @@ if __name__ == "__main__":
         patterns=["*.py"],
         ignore_patterns=["generated/*.py"],
     )
-    gopy_cmd = 'gopy build -output=generated -no-make=true -build-tags="mupdf extlib" .'
+    gopy_cmd = 'GOPY_BACKEND=capi gopy build -output=generated -no-make=true -build-tags="mupdf extlib" .'
     gopy_build = ShellCommandTrick(
         shell_command='cd "$(dirname ${watch_src_path})" && '
         + gopy_cmd

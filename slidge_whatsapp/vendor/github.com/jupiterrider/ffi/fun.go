@@ -1,4 +1,4 @@
-//go:build ((freebsd || linux || windows || darwin) && (amd64 || arm64)) || (linux && riscv64)
+//go:build (freebsd || linux || windows || darwin) && (amd64 || arm64)
 
 package ffi
 

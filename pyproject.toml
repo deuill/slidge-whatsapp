@@ -5,7 +5,7 @@ readme = "README.md"
 requires-python = ">= 3.13"
 license = "AGPL-3.0-or-later"
 authors = [
-  { name = "deuill", email = "alex@deuill.org" },
+  { name = "deuill", email = "deuill@deuill.org" },
   { name = "nicoco", email = "nicoco@nicoco.fr" },
 ]
 keywords = ["bridge", "chat", "gateway", "instant messaging", "whatsapp", "xmpp"]
@@ -33,7 +33,6 @@ slidge-whatsapp = "slidge_whatsapp:main"
 dev = [
   "furo>=2024.8.6",
   "mypy>=1.14.1",
-  "pybindgen~=0.22",
   "pytest>=8.3.4",
   "pytest-asyncio>=0.25.3",
   "ruff>=0.9.1",
@@ -42,7 +41,7 @@ dev = [
 ]
 
 [build-system]
-requires = ["packaging", "poetry-core", "poetry-core>=1.0.0", "poetry-dynamic-versioning>=1.0.0,<2.0.0", "pybindgen"]
+requires = ["packaging", "poetry-core", "poetry-core>=1.0.0", "poetry-dynamic-versioning>=1.0.0,<2.0.0"]
 build-backend = "poetry_dynamic_versioning.backend"
 
 [tool.git-cliff.remote.gitea]

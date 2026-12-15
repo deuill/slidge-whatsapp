@@ -1,4 +1,4 @@
-//go:build ((freebsd || linux || windows || darwin) && (amd64 || arm64)) || (linux && riscv64)
+//go:build (freebsd || linux || windows || darwin) && (amd64 || arm64)
 
 package ffi
 
@@ -86,6 +86,18 @@ type Type struct {
 func NewType(elements ...*Type) Type {
 	elements = append(elements, nil)
 	return Type{Type: Struct, Elements: &elements[0]}
+}
+
+// Cif stands for "Call InterFace". It describes the signature of a function.
+//
+// Use [PrepCif] to initialize it.
+type Cif struct {
+	Abi      uint32
+	NArgs    uint32
+	ArgTypes **Type
+	RType    *Type
+	Bytes    uint32
+	Flags    uint32
 }
 
 // Closure can be used to create callbacks (function pointers) at runtime.

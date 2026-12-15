@@ -103,7 +103,7 @@ ENV GOBIN="/usr/local/bin"
 
 RUN ln -s /venv/lib/python3.* /venv/lib/python
 RUN apt-install-nocache python3-watchdog libmagic1 media-types shared-mime-info
-RUN go install -v github.com/go-python/gopy@master
+RUN go install -v github.com/go-python/gopy@latest
 RUN go install golang.org/x/tools/cmd/goimports@latest
 
 COPY watcher.py /build/

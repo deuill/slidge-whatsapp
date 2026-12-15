@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/google/uuid"
@@ -88,6 +89,7 @@ func (cli *Client) SendFBMessage(
 				Version: proto.Int32(FBArmadilloMessageVersion),
 			},
 		}
+	case nil:
 	default:
 		err = fmt.Errorf("unsupported message type %T", message)
 		return
@@ -99,12 +101,14 @@ func (cli *Client) SendFBMessage(
 	metadata.FrankingKey = random.Bytes(32)
 	msgAttrs := getAttrsFromFBMessage(message)
 	messageAppProto := &waMsgApplication.MessageApplication{
-		Payload: &waMsgApplication.MessageApplication_Payload{
+		Metadata: metadata,
+	}
+	if message != nil {
+		messageAppProto.Payload = &waMsgApplication.MessageApplication_Payload{
 			Content: &waMsgApplication.MessageApplication_Payload_SubProtocol{
 				SubProtocol: &subproto,
 			},
-		},
-		Metadata: metadata,
+		}
 	}
 	messageApp, err := proto.Marshal(messageAppProto)
 	if err != nil {
@@ -200,10 +204,17 @@ func (cli *Client) SendFBMessage(
 	expectedPHash := ag.OptionalString("phash")
 	if len(expectedPHash) > 0 && phash != expectedPHash {
 		cli.Log.Warnf("Server returned different participant list hash when sending to %s. Some devices may not have received the message.", to)
-		// TODO also invalidate device list caches
-		cli.groupCacheLock.Lock()
-		delete(cli.groupCache, to)
-		cli.groupCacheLock.Unlock()
+		switch to.Server {
+		case types.GroupServer:
+			// TODO also invalidate device list caches
+			cli.groupCacheLock.Lock()
+			delete(cli.groupCache, to)
+			cli.groupCacheLock.Unlock()
+		case types.DefaultUserServer, types.MessengerServer:
+			cli.userDevicesCacheLock.Lock()
+			delete(cli.userDevicesCache, to)
+			cli.userDevicesCacheLock.Unlock()
+		}
 	}
 	return
 }
@@ -237,7 +248,7 @@ func (cli *Client) sendGroupV3(
 		return "", nil, fmt.Errorf("failed to create sender key distribution message to send %s to %s: %w", id, to, err)
 	}
 	skdm := &waMsgTransport.MessageTransport_Protocol_Ancillary_SenderKeyDistributionMessage{
-		GroupID:                             proto.String(to.String()),
+		GroupID:                             new(to.String()),
 		AxolotlSenderKeyDistributionMessage: signalSKDMessage.Serialize(),
 	}
 
@@ -466,8 +477,8 @@ func (cli *Client) prepareMessageNodeV3(
 	}
 
 	dsm := &waMsgTransport.MessageTransport_Protocol_Integral_DeviceSentMessage{
-		DestinationJID: proto.String(to.String()),
-		Phash:          proto.String(""),
+		DestinationJID: new(to.String()),
+		Phash:          new(""),
 	}
 
 	start = time.Now()
@@ -655,7 +666,7 @@ func (cli *Client) encryptMessageForDeviceV3(
 	if ciphertext.Type() == protocol.PREKEY_TYPE {
 		encAttrs["type"] = "pkmsg"
 	}
-	copyAttrs(extraAttrs, encAttrs)
+	maps.Copy(encAttrs, extraAttrs)
 
 	return &waBinary.Node{
 		Tag:     "enc",

@@ -158,6 +158,20 @@ func (m *OrderedMap[K, V]) Delete(key K) (didDelete bool) {
 	return ok
 }
 
+// Clear removes all elements so the map can be reused.
+func (m *OrderedMap[K, V]) Clear() {
+	size := m.Len()
+	for key, element := range m.kv {
+		element.next, element.prev = nil, nil
+		delete(m.kv, key)
+	}
+	if len(m.kv) != 0 {
+		// Keys containing NaN cannot be removed with delete.
+		m.kv = make(map[K]*Element[K, V], size)
+	}
+	m.ll = list[K, V]{}
+}
+
 // Front will return the element that is the first (oldest Set element). If
 // there are no elements this will return nil.
 func (m *OrderedMap[K, V]) Front() *Element[K, V] {
@@ -184,4 +198,20 @@ func (m *OrderedMap[K, V]) Copy() *OrderedMap[K, V] {
 func (m *OrderedMap[K, V]) Has(key K) bool {
 	_, exists := m.kv[key]
 	return exists
+}
+
+// Swap swaps the positions of two elements in the ordered map by their keys.
+// If either key does not exist, it returns false.
+// If both keys exist and are swapped (or are the same key), it returns true.
+func (m *OrderedMap[K, V]) Swap(key1, key2 K) bool {
+	e1, ok1 := m.kv[key1]
+	e2, ok2 := m.kv[key2]
+	if !ok1 || !ok2 {
+		return false
+	}
+	if e1 == e2 {
+		return true
+	}
+	m.ll.Swap(e1, e2)
+	return true
 }

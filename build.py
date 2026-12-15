@@ -59,7 +59,8 @@ def build_go() -> None:
             "Make you sure install golang, via your package manager or https://go.dev/dl/"
         )
     os.environ["PATH"] = os.path.expanduser("~/go/bin") + ":" + os.environ["PATH"]
-    subprocess.run(["go", "install", "github.com/go-python/gopy@master"], check=True)
+    os.environ["GOPY_BACKEND"] = "capi"
+    subprocess.run(["go", "install", "github.com/go-python/gopy@latest"], check=True)
     subprocess.run(
         ["go", "install", "golang.org/x/tools/cmd/goimports@latest"], check=True
     )

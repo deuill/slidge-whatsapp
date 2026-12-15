@@ -5,37 +5,6 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.7.0] - 2026-05-10
-
-### Added
-
-- Additional must functions for `Lib.Prep` and `Lib.PrepVar` added:
-    - `func (l Lib) MustPrep(name string, ret *Type, args ...*Type) (f Fun)`
-    - `func (l Lib) MustPrepVar(name string, nFixedArgs int, ret *Type, args ...*Type) (f Fun)`
-
-### Changed
-
-- Unneeded execution bit from embedded libffi binary removed.
-- Dependency `github.com/ebitengine/purego` updated.
-
-## [0.6.0] - 2026-02-11
-
-### Added
-
-- Support for `linux/riscv64` added [#15](https://github.com/JupiterRider/ffi/issues/15).
-
-### Changed
-
-- Dependency `github.com/ebitengine/purego` updated (required for linux/riscv64).
-
-## [0.5.1] - 2025-07-29
-
-### Fixed
-
-- `DefaultAbi` had a wrong value on Windows ARM64.
-- Missing extra field attached to `Cif` (Windows/macOS ARM64).
-- Embedded libffi binaries have been updated to 3.5.1.
-
 ## [0.5.0] - 2025-06-10
 
 ### Added
@@ -110,9 +79,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Dependencies `github.com/ebitengine/purego` and `golang.org/x/sys` updated.
 
-[0.7.0]: https://github.com/JupiterRider/ffi/compare/v0.6.0...v0.7.0
-[0.6.0]: https://github.com/JupiterRider/ffi/compare/v0.5.1...v0.6.0
-[0.5.1]: https://github.com/JupiterRider/ffi/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/JupiterRider/ffi/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/JupiterRider/ffi/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/JupiterRider/ffi/compare/v0.3.0...v0.4.0
