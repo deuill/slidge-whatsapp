@@ -82,20 +82,37 @@ class Gateway(BaseGateway[Session, Any, ModuleData]):
         self.whatsapp.Init()
 
     def localpart_to_legacy_id(self, localpart: str) -> tuple[LocalpartType, str]:
-        if localpart.startswith("+"):
-            phone = localpart[1:]
-            if not re.match(r"\d+", phone):
-                raise XMPPError(
-                    "bad-request", f"This does not look like a phone number: {phone}"
-                )
-            return "contact", f"{phone}@{whatsapp.DefaultUserServer}"
-        elif localpart.startswith("#"):
-            return "room", f"{localpart[1:]}@{whatsapp.DefaultGroupServer}"
-        else:
-            raise XMPPError("bad-request", "slidge-whatsapp JIDs start with + or #")
+        prefix, wa_id = localpart[0], localpart[1:]
+        match prefix:
+            case "-":
+                self.raise_if_not_int(wa_id)
+                return "contact", f"{wa_id}@lid"
+            case "+":
+                self.raise_if_not_int(wa_id)
+                return "contact", f"{wa_id}@{whatsapp.DefaultUserServer}"
+            case "#":
+                return "room", f"{wa_id}@{whatsapp.DefaultGroupServer}"
+            case _:
+                raise XMPPError("bad-request", f"Not a valid localpart {localpart!r}")
+
+    @staticmethod
+    def raise_if_not_int(wa_id: str) -> None:
+        if not re.match(r"\d+", wa_id):
+            raise XMPPError("bad-request", f"{wa_id!r} is not an integer")
 
     def legacy_id_to_localpart(self, type_: LocalpartType, legacy_id: str) -> str:
-        return f"{'+' if type_ == 'contact' else '#'}{legacy_id.split('@')[0]}"
+        wa_local, domain = legacy_id.split("@")
+        match domain, type_:
+            case "lid", "contact":
+                return f"-{wa_local}"
+            case whatsapp.DefaultUserServer, "contact":
+                return f"+{wa_local}"
+            case whatsapp.DefaultGroupServer, "room":
+                return f"#{wa_local}"
+            case _:
+                raise XMPPError(
+                    "internal-server-error", f"{legacy_id!r} cannot be a {type_}"
+                )
 
     async def validate(
         self, user_jid: JID, registration_form: JSONSerializable

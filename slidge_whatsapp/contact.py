@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -16,6 +15,7 @@ from .generated import whatsapp
 from .mixins import AvatarMixin, RecipientMixin, strip_quote_prefix
 
 if TYPE_CHECKING:
+    from .gateway import Gateway
     from .group import Participant
     from .session import Session
 
@@ -54,14 +54,6 @@ class Contact(AvatarMixin, RecipientMixin, LegacyContact[_Attr]):  # type:ignore
 
     @batch_set_attributes
     def update_info(self, wa_contact: whatsapp.Contact) -> None:
-        if whatsapp.IsAnonymousJID(self.legacy_id):  # type:ignore[no-untyped-call]
-            raise XMPPError(
-                "item-not-found", f"LIDs are not valid contact IDs: {self.legacy_id}"
-            )
-        # If we receive presences, the status will be updated accordingly. But presences do not
-        # work reliably, and having contacts offline has annoying side effects, such as contacts not
-        # appearing in the participant list of groups.
-
         self._session.log.debug(
             "User named %s, friend: %s", wa_contact.Name, wa_contact.IsFriend
         )
@@ -111,6 +103,7 @@ class Contact(AvatarMixin, RecipientMixin, LegacyContact[_Attr]):  # type:ignore
 
 class Roster(LegacyRoster[Contact]):
     _session: Session
+    xmpp: Gateway
 
     async def fill(self) -> AsyncIterator[Contact]:
         """
@@ -141,13 +134,14 @@ class Roster(LegacyRoster[Contact]):
     async def create(
         self, legacy_id: str, wa_contact: whatsapp.Contact | None = None
     ) -> Contact:
-        if re.match(rf"\d+@{whatsapp.DefaultUserServer}", legacy_id):
-            contact = self._create(legacy_id)
-        else:
+        wa_local, domain = legacy_id.split("@")
+        self.xmpp.raise_if_not_int(wa_local)
+        if domain not in ("lid", whatsapp.DefaultUserServer):
             raise XMPPError(
                 "internal-server-error",
-                f"This does not like a valid whatsapp adress: {legacy_id!r}",
+                f"This does not like a valid whatsapp domain: {domain!r}",
             )
+        contact = self._create(legacy_id)
         if wa_contact is not None:
             contact.update_info(wa_contact)
         return contact
