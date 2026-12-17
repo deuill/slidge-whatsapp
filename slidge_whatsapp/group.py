@@ -31,7 +31,7 @@ _last_seen = cast(property, PresenceMixin.last_seen)  # ty:ignore
 
 class Participant(LegacyParticipant[Contact]):
     _room: Room
-    _session: Session
+    _session: Session  # ty: ignore[incompatible-mutable-override]
 
     @_last_seen.setter
     def last_seen(self, last_seen: datetime | None) -> None:
@@ -104,7 +104,7 @@ class Participant(LegacyParticipant[Contact]):
         )
 
 
-class _RoomAttr(TypedDict, total=True):
+class _RoomAttr(TypedDict, total=True, closed=True):
     history_requested: bool
 
 
@@ -114,7 +114,7 @@ class Room(  # ty:ignore
     AvatarMixin,
     LegacyRoom[Participant, _RoomAttr],  # type:ignore[type-var]
 ):
-    _session: Session
+    _session: Session  # ty: ignore[incompatible-mutable-override]
 
     HAS_DESCRIPTION = False
     REACTIONS_SINGLE_EMOJI = True

@@ -8,8 +8,8 @@ import os
 import subprocess
 import sys
 
-from watchdog.observers import Observer
-from watchdog.tricks import AutoRestartTrick, ShellCommandTrick
+from watchdog.observers import Observer  # ty: ignore[import-not-found]
+from watchdog.tricks import AutoRestartTrick, ShellCommandTrick  # ty: ignore[import-not-found]
 
 if __name__ == "__main__":
     observer = Observer()

@@ -492,7 +492,7 @@ class Session(
             for wa_contact in self.whatsapp.GetContacts(refresh=True):  # type:ignore[no-untyped-call]
                 await self.contacts.by_wa_contact(wa_contact)
             # This works but is really hacky, slidge core should expose this more cleanly
-            await SyncContacts.sync(self, self, self.user_jid)  # type:ignore
+            await SyncContacts.sync(self, self, self.user_jid)  # type:ignore[arg-type]  # ty: ignore[invalid-argument-type]
 
     def message_is_carbon(self, c: Recipient, legacy_msg_id: str) -> bool:
         with self.xmpp.store.session() as orm:

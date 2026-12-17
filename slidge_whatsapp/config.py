@@ -13,7 +13,7 @@ from slidge import global_config
 try:
     DB_PATH: Path | None = global_config.HOME_DIR / "whatsapp" / "whatsapp.db"
 except AttributeError:
-    DB_PATH: Path | None = None  # type:ignore
+    DB_PATH: Path | None = None  # type:ignore[no-redef]
 
 DB_PATH__DOC = (
     "The path to the database used for the WhatsApp plugin. Default to "

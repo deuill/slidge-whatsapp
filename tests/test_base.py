@@ -12,7 +12,7 @@ class TestSlidgeWhatsapp(SlidgeTest):
     def test_base(self):
         self.recv("<presence />")
         reply = self.next_sent()
-        assert reply["type"] == "error"
+        assert reply["type"] == "error"  # ty: ignore[not-subscriptable]
 
 
 def test_preferences() -> None:

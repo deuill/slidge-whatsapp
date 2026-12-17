@@ -111,6 +111,7 @@ exclude = [
 ]
 check_untyped_defs = true
 strict = true
+enable_error_code = ["ignore-without-code"]
 
 [[tool.mypy.overrides]]
 module = [

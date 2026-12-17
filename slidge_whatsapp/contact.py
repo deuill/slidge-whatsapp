@@ -20,12 +20,12 @@ if TYPE_CHECKING:
     from .session import Session
 
 
-class _Attr(TypedDict, total=True):
+class _Attr(TypedDict, total=True, closed=True):
     lid: str | None
 
 
 class Contact(AvatarMixin, RecipientMixin, LegacyContact[_Attr]):  # type:ignore[type-var]
-    _session: Session
+    _session: Session  # ty: ignore[incompatible-mutable-override]
 
     CORRECTION = True
     REACTIONS_SINGLE_EMOJI = True
