@@ -124,7 +124,7 @@ class Roster(LegacyRoster[Contact]):
         Adds a WhatsApp contact to local roster, filling all required and optional information.
         """
         legacy_id = wa_contact.Actor.JID or wa_contact.Actor.LID
-        if legacy_id is None:
+        if not legacy_id:
             self.log.warning("Neither JID nor LID? %r", wa_contact)
             return None
         contact = await self.get_or_create(legacy_id, wa_contact)
