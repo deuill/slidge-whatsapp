@@ -155,6 +155,15 @@ class Room(  # ty:ignore
         self._session.whatsapp.RequestMessageHistory(self.legacy_id, oldest_message)  # type:ignore[no-untyped-call]
         self.history_requested = True
 
+    def is_sent_by_user(self, legacy_msg_id: str) -> bool:
+        """
+        Whether the archived message was sent by the gateway user, i.e. our own
+        WhatsApp account, as opposed to another group participant.
+        """
+        for message in self.get_archived_messages(legacy_msg_id):
+            return message.from_user
+        return False
+
     def get_sender_lid(self, legacy_msg_id: str) -> str:
         for message in self.get_archived_messages(legacy_msg_id):
             break
@@ -280,7 +289,9 @@ class Room(  # ty:ignore
         return whatsapp.Actor(  # type:ignore[no-untyped-call]
             JID=jid,
             LID=lid or "",
-            IsMe=self._session.message_is_carbon(self, legacy_msg_id),
+            # Not message_is_carbon(): in groups it is true for every archived
+            # message, which marks other participants' messages as our own.
+            IsMe=self.is_sent_by_user(legacy_msg_id),
         )
 
     def _set_reply_to(
